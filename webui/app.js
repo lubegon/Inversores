@@ -973,7 +973,7 @@ async function initSettings(config) {
 
   const groups = [
     { title: "🔌 Cuentas de Scrapers", keys: ["SHINE_USER", "SHINE_PASS", "VALUES_USER", "VALUES_PASS", "GROWATT_USER", "GROWATT_PASS"] },
-    { title: "🚀 Opciones Values", keys: ["VALUES_TURBO", "VALUES_USE_DEVICE_LIST", "VALUES_LIMIT_MONITORS"] },
+    { title: "🚀 Opciones Values", keys: ["VALUES_LOGIN_URL", "VALUES_INSPECTION_URL", "VALUES_TURBO", "VALUES_USE_DEVICE_LIST", "VALUES_LIMIT_MONITORS"] },
     { title: "⏱️ Tiempos de Espera (Timeouts)", keys: ["SHINE_DEFAULT_TIMEOUT_MS", "SHINE_NAV_TIMEOUT_MS", "VALUES_DEFAULT_TIMEOUT_MS", "VALUES_NAV_TIMEOUT_MS"] },
     { title: "💻 Preferencias del Sistema", keys: ["HEADLESS", "WEBUI_HOST", "WEBUI_PORT"] }
   ];
@@ -999,11 +999,15 @@ async function initSettings(config) {
       } else {
         const type = key.includes('PASS') ? 'password' : (key.includes('TIMEOUT') || key.includes('PORT') ? 'number' : 'text');
         let ph = '';
-        if (key.includes('USER')) ph = 'Ej: admin / test@correo.com';
-        if (key.includes('PASS')) ph = 'Contraseña...';
-        if (key.includes('TIMEOUT')) ph = 'Ej: 30000 (ms)';
-        if (key.includes('HOST')) ph = 'Ej: 0.0.0.0';
-        if (key.includes('PORT')) ph = 'Ej: 8000';
+        if (key === 'VALUES_USER') ph = 'Usuario personal de ValueClouds';
+        else if (key === 'VALUES_PASS') ph = 'Contraseña personal...';
+        else if (key === 'VALUES_LOGIN_URL') ph = 'Por defecto: https://www.valueclouds.com/#/entry';
+        else if (key === 'VALUES_INSPECTION_URL') ph = 'Por defecto: https://www.valueclouds.com/#/system/device';
+        else if (key.includes('USER')) ph = 'Ej: admin / test@correo.com';
+        else if (key.includes('PASS')) ph = 'Contraseña...';
+        else if (key.includes('TIMEOUT')) ph = 'Ej: 30000 (ms)';
+        else if (key.includes('HOST')) ph = 'Ej: 0.0.0.0';
+        else if (key.includes('PORT')) ph = 'Ej: 8000';
         groupHtml += `<div class="setting-row"><label class="setting-label">${key}</label><input type="${type}" class="pro-input setting-input" data-key="${key}" value="${escapeHtml(val)}" placeholder="${ph}"></div>`;
       }
     }
@@ -1085,7 +1089,11 @@ async function initSettings(config) {
         const json = await resp.json();
         if (!json.ok) throw new Error(json.error || "Server error");
         
-        btnSave.textContent = `¡Guardado Exitoso!`;
+        if (Array.isArray(json.session_reset) && json.session_reset.length > 0) {
+          btnSave.textContent = `¡Guardado! Sesión renovada`;
+        } else {
+          btnSave.textContent = `¡Guardado Exitoso!`;
+        }
         setTimeout(() => {
           btnSave.disabled = false;
           btnSave.textContent = `Guardar Configuración`;

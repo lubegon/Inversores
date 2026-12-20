@@ -1,5 +1,5 @@
 {
-    "version": "2.19.13",
-    "release_date": "2026-11-29",
-    "notes": "Actualizacion de la memoria y directrices del modulo Values en AGENTS.md y skill entorno-windows10-restringido: soporte para credenciales individuales por operador, prohibicion de SystemExit por storage/values.json inexistente, auto-login autonomo in-place, invalidacion de sesion al cambiar contrasena y fallbacks de URLs/selectores en codigo."
+    "version": "2.19.14",
+    "release_date": "2026-12-20",
+    "notes": "Paridad completa del modulo Values (https://www.valueclouds.com/) con ShineMonitor y Growatt: URLs y selectores por defecto integrados, soporte de credenciales individuales por operador sin sobrescribir .env, auto-login in-place sin SystemExit, invalidacion automatica de sesion al cambiar usuario/clave (CLI y WebUI), correccion de NameError PlaywrightTimeoutError, fast-skip en tablas vacias, sincronizacion Supabase en lote (plantas+dispositivos+telemetria) y correcciones en metricas/Excel/WebUI."
 }

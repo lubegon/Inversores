@@ -36,19 +36,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from typing import Any
 
+_PENDING_VALUES_PLANTS: list[dict[str, Any]] = []
+_PENDING_VALUES_DEVICES: list[dict[str, Any]] = []
 _PENDING_VALUES_TELEMETRY: list[dict[str, Any]] = []
 
 from .common import (
     MonitorRef,
+    RunLogger,
     connect_db,
     dump_debug,
+    ensure_fresh_storage_state_path,
     ensure_meta_tables,
     ensure_monitor_table,
     env_flag,
     launch_browser,
+    update_sync_status,
+    values_inspection_url,
     values_login_if_needed,
     values_open_inspection_from_menu,
     monitor_table_name,
@@ -261,35 +268,6 @@ def _filter_row_to_fixed_columns(
     for col in fixed_columns:
         nk = _normalize_header_key(col)
         out[col] = by_norm.get(nk)
-    return out
-
-    fixed_row = table.locator(".el-table__fixed-body-wrapper tbody tr").first
-    main_row = table.locator(".el-table__body-wrapper tbody tr").first
-
-    out: dict[str, str | None] = {}
-    for wanted in fixed_columns:
-        nk = _normalize_header_key(wanted)
-        col_info = header_map.get(nk)
-        if not col_info:
-            out[wanted] = None
-            continue
-
-        col_cls, is_fixed = col_info
-        row = fixed_row if is_fixed else main_row
-
-        val = ""
-        try:
-            cell = row.locator(f"td.{col_cls} .cell").first
-            val = " ".join((cell.inner_text() or "").split()).strip()
-        except Exception:
-            try:
-                cell = row.locator(f"td.{col_cls}").first
-                val = " ".join((cell.inner_text() or "").split()).strip()
-            except Exception:
-                val = ""
-
-        out[wanted] = val if val != "" else None
-
     return out
 
 
@@ -660,6 +638,9 @@ def _insert_row(
     row_timestamp: str | None,
     columns: dict[str, str],
     values_by_header: dict[str, str],
+    monitor_key: str = "",
+    monitor_name: str = "",
+    has_valid_data: bool = True,
 ) -> None:
     cols: list[str] = ["captured_at", "row_timestamp"]
     params: list[object] = [captured_at, row_timestamp]
@@ -677,24 +658,45 @@ def _insert_row(
         f"INSERT INTO {table_name} ({sql_cols}) VALUES ({placeholders})",
         params,
     )
-    # Acumular para sincronización remota con Supabase al finalizar todo el scraping
-    _PENDING_VALUES_TELEMETRY.append({
+
+    mkey = monitor_key or table_name
+    mname = monitor_name or table_name
+    _PENDING_VALUES_PLANTS.append({
         "provider": "values",
-        "device_key": table_name,
-        "update_time": row_timestamp or "",
-        "status": "Normal",
-        "metrics": values_by_header,
-        "inserted_at": captured_at,
+        "plant_id": mkey,
+        "name": mname,
+        "metadata": {"table_name": table_name},
     })
+    _PENDING_VALUES_DEVICES.append({
+        "provider": "values",
+        "plant_id": mkey,
+        "device_key": table_name,
+        "device_name": mname,
+        "device_type": "Inverter",
+        "metadata": {"table_name": table_name},
+    })
+    if has_valid_data:
+        metrics_payload = dict(values_by_header)
+        metrics_payload["monitor_name"] = mname
+        metrics_payload["device_name"] = mname
+        metrics_payload["table_name"] = table_name
+        _PENDING_VALUES_TELEMETRY.append({
+            "provider": "values",
+            "device_key": table_name,
+            "update_time": row_timestamp or "",
+            "status": "Normal",
+            "metrics": metrics_payload,
+            "inserted_at": captured_at,
+        })
 
 
 def main() -> None:
     base_dir = Path(__file__).resolve().parents[2]
     load_dotenv(dotenv_path=base_dir / ".env")
 
-    inspection_url = os.getenv("VALUES_INSPECTION_URL")
-    if not inspection_url:
-        raise SystemExit("Falta VALUES_INSPECTION_URL en .env")
+    log = RunLogger(base_dir, log_filename="last_values_scrape.log")
+    inspection_url = values_inspection_url()
+    log.step(f"Values scrape: iniciar (URL: {inspection_url})")
 
     table_sel = os.getenv("VALUES_SEL_HISTORY_TABLE") or "#maxSeld div.el-table"
     header_sel = (
@@ -719,10 +721,8 @@ def main() -> None:
     except Exception:
         tree_max_steps = None
     storage_dir = base_dir / "storage"
-    storage_state_path = storage_dir / "values.json"
+    state_path = ensure_fresh_storage_state_path(base_dir)
     monitors_path = storage_dir / "values-monitors.json"
-    if not storage_state_path.exists():
-        raise SystemExit("No existe storage/values.json. Ejecuta primero: python values_login.py")
     if not monitors_path.exists():
         raise SystemExit(
             "No existe storage/values-monitors.json. Ejecuta primero: python values_discover_monitors.py"
@@ -770,7 +770,10 @@ def main() -> None:
 
     with sync_playwright() as p:
         browser = launch_browser(p, headless=headless)
-        context = browser.new_context(storage_state=str(storage_state_path), ignore_https_errors=True)
+        if state_path:
+            context = browser.new_context(storage_state=str(state_path), ignore_https_errors=True)
+        else:
+            context = browser.new_context(ignore_https_errors=True)
 
         fast_mode = env_flag("VALUES_FAST", False)
         if fast_mode:
@@ -803,8 +806,8 @@ def main() -> None:
         try:
             # Ir a inspección y preparar árbol
             page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-            values_login_if_needed(page)
-            if page.url != inspection_url:
+            logged_in = values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
+            if logged_in or "#/system/device" not in (page.url or "").lower():
                 page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
             values_open_inspection_from_menu(page)
 
@@ -833,9 +836,17 @@ def main() -> None:
                 mon_key = mon.external_id or mon.name
                 table_name = monitor_table_name(mon_key)
                 t0 = time.perf_counter()
+                update_sync_status("values", idx, len(monitors), "syncing", base_dir)
                 print(f"[{idx}/{len(monitors)}] {mon.name}", flush=True)
 
                 try:
+                    if "#/entry" in (page.url or "").lower():
+                        log.warn("Sesión expirada en Values durante recorrido. Re-autenticando in-place...")
+                        values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
+                        page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                        values_open_inspection_from_menu(page)
+                        _ensure_energy_storage_tree_open(page)
+
                     # En turbo, intentar el flujo rápido y, si falla, hacer reset pesado 1 vez.
                     max_attempts = 2 if turbo else 1
                     last_err: Exception | None = None
@@ -973,20 +984,35 @@ def main() -> None:
                             except Exception:
                                 pass
 
-                            # Extracción primaria (rápida + alineada): por clases de columna ElementUI.
+                            # Extracción primaria (rápida + alineada): detectar filas o estado vacío sin esperar 60s
                             t5 = time.perf_counter()
                             try:
-                                # Esperar a que haya al menos una fila renderizada.
-                                hist_table.locator(".el-table__body-wrapper tbody tr").first.wait_for(state="visible", timeout=20_000)
+                                table_state = page.wait_for_function(
+                                    """() => {
+                                        const root = document.querySelector('#maxSeld');
+                                        if (!root) return null;
+                                        const tables = Array.from(root.querySelectorAll('div.el-table'));
+                                        for (const t of tables) {
+                                            if (t.querySelector('.el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr')) {
+                                                return 'has_rows';
+                                            }
+                                            const empty = t.querySelector('.el-table__empty-block, .el-table__empty-text');
+                                            if (empty && empty.offsetParent !== null) {
+                                                return 'empty';
+                                            }
+                                        }
+                                        return null;
+                                    }""",
+                                    timeout=12_000,
+                                ).json_value()
                             except Exception:
-                                try:
-                                    hist_table.locator(".el-table__fixed-body-wrapper tbody tr").first.wait_for(state="visible", timeout=60_000)
-                                except Exception:
-                                    # Si no hay filas visibles, registrar NO DATA y salir sin reintentos
-                                    print(f"  NO DATA: {mon.name} (tabla vacía, sin reintentos)", flush=True)
-                                    filtered = {k: None for k in VALUES_COLUMNS_TO_EXTRACT}
-                                    last_err = None
-                                    break
+                                table_state = "empty"
+
+                            if table_state != "has_rows":
+                                print(f"  NO DATA: {mon.name} (tabla vacía, sin reintentos)", flush=True)
+                                filtered = {k: None for k in VALUES_COLUMNS_TO_EXTRACT}
+                                last_err = None
+                                break
                             if elementui_header_map is None:
                                 elementui_header_map = _build_elementui_header_map(hist_table)
                             filtered = _extract_first_row_fixed_columns_elementui_cached(
@@ -1104,6 +1130,7 @@ def main() -> None:
                         table_name=table_name,
                         seen_at=captured_at,
                     )
+                    non_empty = sum(1 for v in filtered.values() if v is not None and str(v).strip() != "")
                     _insert_row(
                         conn,
                         table_name=table_name,
@@ -1111,11 +1138,29 @@ def main() -> None:
                         row_timestamp=row_timestamp,
                         columns=columns_map,
                         values_by_header={k: ("" if v is None else str(v)) for k, v in filtered.items()},
+                        monitor_key=mon_key,
+                        monitor_name=mon.name,
+                        has_valid_data=(non_empty > 0),
                     )
                     conn.commit()
 
                     # Confirmación + métrica de completitud
-                    non_empty = sum(1 for v in filtered.values() if v is not None and str(v).strip() != "")
+                    try:
+                        from providers.system_logger import log_sys_event
+                        if non_empty > 0:
+                            log_sys_event(
+                                "INFO",
+                                "SCRAPER",
+                                f"[OK] Values {idx}/{len(monitors)}: {mon.name} | Tabla: {table_name} | Update: {row_timestamp or ''}",
+                            )
+                        else:
+                            log_sys_event(
+                                "WARNING",
+                                "SCRAPER",
+                                f"[NO_DATA] Values {idx}/{len(monitors)}: {mon.name} | Tabla vacía",
+                            )
+                    except Exception:
+                        pass
                     print(
                         "  Dato enviado correctamente a la Base de datos"
                         + f" | tabla={table_name}"
@@ -1165,15 +1210,31 @@ def main() -> None:
             browser.close()
             conn.close()
 
-    # 1) Envío de copia a Supabase en bloque de alta velocidad
-    if _PENDING_VALUES_TELEMETRY:
+    # 1) Envío de copia a Supabase en bloque de alta velocidad (plantas + dispositivos + telemetría)
+    if _PENDING_VALUES_PLANTS or _PENDING_VALUES_DEVICES or _PENDING_VALUES_TELEMETRY:
         try:
-            from providers.supabase_client import save_telemetry_readings_batch
-            inserted = save_telemetry_readings_batch(_PENDING_VALUES_TELEMETRY)
-            print(f"[OK] Sincronización masiva Supabase completada ({inserted} lecturas)", flush=True)
+            from providers.supabase_client import (
+                save_devices_batch,
+                save_plants_batch,
+                save_telemetry_readings_batch,
+            )
+            log.step("Iniciando sincronización masiva con Supabase...")
+            if _PENDING_VALUES_PLANTS:
+                save_plants_batch(_PENDING_VALUES_PLANTS)
+            if _PENDING_VALUES_DEVICES:
+                save_devices_batch(_PENDING_VALUES_DEVICES)
+            if _PENDING_VALUES_TELEMETRY:
+                inserted = save_telemetry_readings_batch(_PENDING_VALUES_TELEMETRY)
+                log.ok(f"Sincronización masiva Supabase completada ({inserted} lecturas)")
+            else:
+                log.ok("Sincronización Supabase completada (0 lecturas con datos)")
         except Exception as ex:
-            print(f"[WARN] Error en sincronización masiva Supabase: {ex}", flush=True)
+            log.warn(f"Error en sincronización masiva Supabase: {ex}")
+        _PENDING_VALUES_PLANTS.clear()
+        _PENDING_VALUES_DEVICES.clear()
         _PENDING_VALUES_TELEMETRY.clear()
+
+    update_sync_status("values", len(monitors), len(monitors), "completed", base_dir)
 
     # 2) Reporte Excel Local solo si no es gestionado por _waiter de WebUI
     if not os.getenv("WEBUI_MANAGED_JOB"):

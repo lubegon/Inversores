@@ -287,7 +287,7 @@ def _is_db_row_from_today(row_dict: dict[str, Any]) -> bool:
         if val and _is_today(val):
             return True
 
-    for k in ("update_time", "Timestamp", "timestamp"):
+    for k in ("update_time", "row_timestamp", "Timestamp", "timestamp"):
         val = row_dict.get(k)
         if val and _is_today(val):
             return True
@@ -689,6 +689,7 @@ def _fetch_supabase_telemetry_map(provider: str) -> dict[str, dict[str, Any]]:
                     tbl_name,
                     m.get("plant_id"),
                     m.get("device_name"),
+                    m.get("monitor_name"),
                 ]
                 for k in keys_to_index:
                     if k:
@@ -743,7 +744,7 @@ def _fetch_supabase_telemetry_by_slot_map(provider: str) -> dict[tuple[str, str]
                 p_name = str(m.get("plant_name") or "").strip()
                 d_serial = str(m.get("device_serial") or "").strip()
                 tbl_name = str(r.get("table_name") or m.get("table_name") or "").strip()
-                clean_tbl = tbl_name[2:] if tbl_name.startswith("g_") else tbl_name
+                clean_tbl = tbl_name[2:] if tbl_name.startswith(("g_", "m_")) else tbl_name
                 clean_tbl = re.sub(r"_[0-9a-fA-F]{8}$", "", clean_tbl).replace("_", " ").strip()
                 combo1 = f"{p_name} {d_serial}".strip() if (p_name and d_serial) else ""
                 combo2 = f"{clean_name} {d_serial}".strip() if (clean_name and d_serial) else ""
@@ -760,6 +761,7 @@ def _fetch_supabase_telemetry_by_slot_map(provider: str) -> dict[tuple[str, str]
                     clean_tbl,
                     m.get("plant_id"),
                     m.get("device_name"),
+                    m.get("monitor_name"),
                 ]
                 for s_name in candidate_slots:
                     for k in keys_to_index:
@@ -1586,7 +1588,6 @@ def _update_report_shinemonitor_sheet(*, ws, conn_sm: sqlite3.Connection | None,
 
 def _update_report_values_sheet(*, ws, conn_values: sqlite3.Connection | None, slot: str) -> None:
     """Genera/actualiza la hoja Values desde la BD o Supabase."""
-
     slot = _canonical_slot(slot)
     slot_label = _slot_label_excel(slot)
     if not slot or not slot_label:
@@ -1762,11 +1763,38 @@ def _update_report_values_sheet(*, ws, conn_values: sqlite3.Connection | None, s
     def _latest_row(table: str) -> dict[str, Any] | None:
         return _sqlite_latest_row(conn_values, table)
 
+    def _sqlite_values_by_slot(table: str) -> dict[str, dict[str, Any]]:
+        out_slots: dict[str, dict[str, Any]] = {}
+        if conn_values is None:
+            return out_slots
+        try:
+            cols = _sqlite_columns(conn_values, table)
+            if not cols:
+                return out_slots
+            rows = conn_values.execute(
+                f'SELECT * FROM "{table}" ORDER BY id DESC LIMIT 12'
+            ).fetchall()
+            for rw in rows:
+                d = dict(zip(cols, rw))
+                rt = str(d.get("row_timestamp") or "").strip()
+                ca = str(d.get("captured_at") or "").strip()
+                if not _is_today(rt) and not _is_today(ca):
+                    continue
+                for cand in (rt, ca):
+                    if cand and _is_today(cand):
+                        cs = _slot_for_timestamp(cand)
+                        if cs and cs not in out_slots:
+                            out_slots[cs] = d
+        except Exception:
+            pass
+        return out_slots
+
     row = 2
     for mon_name, t in monitors:
         if not mon_name or not t:
             continue
         colmap = table_map.get(t, {})
+        sqlite_by_slot = _sqlite_values_by_slot(t)
 
         # Escribir bloque de 4 filas
         for i, hl in enumerate(hour_labels):
@@ -1797,9 +1825,13 @@ def _update_report_values_sheet(*, ws, conn_values: sqlite3.Connection | None, s
                         if supa_m:
                             prev = supa_m
                             break
+            if (not prev or not _has_numeric_metrics(prev)) and not is_after:
+                local_slot = sqlite_by_slot.get(slot_i)
+                if local_slot:
+                    prev = local_slot
             # Saneamiento anti-duplicación: si prev contiene un timestamp que no pertenece a este slot_i, descartarlo
             if prev:
-                prev_ts = prev.get("timestamp") or prev.get("update_time") or prev.get("Timestamp")
+                prev_ts = prev.get("timestamp") or prev.get("update_time") or prev.get("row_timestamp") or prev.get("Timestamp") or prev.get("captured_at")
                 if prev_ts and _is_today(prev_ts):
                     prev_slot = _slot_for_timestamp(prev_ts)
                     if prev_slot and prev_slot != slot_i:
@@ -1809,8 +1841,11 @@ def _update_report_values_sheet(*, ws, conn_values: sqlite3.Connection | None, s
                 hn = _norm_key(h)
                 if hn in (_norm_key("monitor_name"), _norm_key("hora")):
                     continue
-                p_val = _get_val_from_dict(prev, h) if prev else None
+                db_col = colmap.get(hn)
+                p_val = prev.get(db_col) if (prev and db_col and db_col in prev) else (_get_val_from_dict(prev, h) if prev else None)
                 if hn == _norm_key("timestamp"):
+                    if p_val in (None, "", " "):
+                        p_val = prev.get("row_timestamp") or prev.get("captured_at") if prev else None
                     if p_val in (None, "", " "):
                         p_val = "SIN DATOS" if (not is_after and not has_prev_val) else None
                     else:
@@ -1839,7 +1874,14 @@ def _update_report_values_sheet(*, ws, conn_values: sqlite3.Connection | None, s
 
         # Saneamiento anti-duplicación: verificar que best pertenezca estrictamente al slot pedido
         if best:
-            best_ts = best.get("timestamp") or best.get("update_time") or best.get("Timestamp") or best.get("inserted_at")
+            best_ts = (
+                best.get("timestamp")
+                or best.get("update_time")
+                or best.get("row_timestamp")
+                or best.get("Timestamp")
+                or best.get("inserted_at")
+                or best.get("captured_at")
+            )
             best_slot = _slot_for_timestamp(best_ts)
             if best_slot and best_slot != slot:
                 specific = None
@@ -1849,6 +1891,8 @@ def _update_report_values_sheet(*, ws, conn_values: sqlite3.Connection | None, s
                         if supa_m:
                             specific = supa_m
                             break
+                if specific is None:
+                    specific = sqlite_by_slot.get(slot)
                 best = specific
 
         # buscar fila del slot
@@ -1887,6 +1931,8 @@ def _update_report_values_sheet(*, ws, conn_values: sqlite3.Connection | None, s
                                 val = bv
                                 break
                     if hn == _norm_key("timestamp"):
+                        if val in (None, "", " "):
+                            val = best.get("row_timestamp") or best.get("captured_at")
                         if val in (None, "", " "):
                             val = status or "SIN DATOS"
                         else:
@@ -2763,6 +2809,7 @@ def _render_report_html_view(slot: str = "", autoprint: bool = False) -> str:
         <div class="btn-group">
             <button class="btn" onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
             <a href="/api/report/download?slot={slot}" class="btn btn-green">📊 Descargar Excel (.xlsx)</a>
+            <!-- Creado por Luis G. -->
             <button class="btn btn-close" onclick="window.close()">✕ Cerrar</button>
         </div>
     </div>
@@ -2809,7 +2856,6 @@ def _append_plant_event(*, provider: str, plant_id: str, outcome: str, ts: float
         return
     if outcome not in ("ok", "fail"):
         return
-# Creado por Luis G.
     try:
         _ensure_storage()
         path = _events_file(provider)
@@ -3634,6 +3680,44 @@ def _sqlite_max_ok_voltage_id(conn: sqlite3.Connection, table: str, voltage_col:
         return _sqlite_max_ok_id(conn, table)
 
 
+def _values_voltage_col(conn: sqlite3.Connection, table: str) -> str | None:
+    """Resuelve la columna real de voltaje en tablas de Values (c_inverter_voltage_* o c_battery_voltage_*)."""
+    try:
+        rows = conn.execute(
+            "SELECT header_text, column_name FROM meta_columns WHERE table_name = ?",
+            (table,),
+        ).fetchall()
+        fallback_bat: str | None = None
+        for h_txt, col_nm in rows:
+            hl = str(h_txt or "").lower()
+            cn = str(col_nm or "").strip()
+            if not cn:
+                continue
+            if "inverter voltage" in hl:
+                return cn
+            if fallback_bat is None and "battery voltage" in hl:
+                fallback_bat = cn
+        if fallback_bat:
+            return fallback_bat
+    except Exception:
+        pass
+    try:
+        cols = _sqlite_columns(conn, table)
+        if "Inverter_Voltage_V" in cols:
+            return "Inverter_Voltage_V"
+        for c in cols:
+            cl = c.lower()
+            if cl.startswith("c_inverter_voltage"):
+                return c
+        for c in cols:
+            cl = c.lower()
+            if cl.startswith("c_battery_voltage"):
+                return c
+    except Exception:
+        pass
+    return None
+
+
 def _snapshot_baseline_max_id(provider: str) -> dict[str, int] | None:
     """Snapshot por corrida: max(id) por tabla esperada.
 
@@ -3660,7 +3744,8 @@ def _snapshot_baseline_max_id(provider: str) -> dict[str, int] | None:
                     if provider == "shinemonitor":
                         out[t] = _sqlite_max_ok_voltage_id(conn, t, "Inverter Voltage(V)")
                     elif provider == "values":
-                        out[t] = _sqlite_max_ok_voltage_id(conn, t, "Inverter_Voltage_V")
+                        vcol = _values_voltage_col(conn, t)
+                        out[t] = _sqlite_max_ok_voltage_id(conn, t, vcol) if vcol else _sqlite_max_id(conn, t)
                     else:
                         out[t] = _sqlite_max_id(conn, t)
                 except Exception:
@@ -4516,14 +4601,15 @@ def _metrics() -> dict[str, Any]:
                     providers["values"]["operativity_total"] = total
                     providers["values"]["operativity_pct"] = int(round((ok / total) * 100)) if total else None
 
-                col = "Inverter_Voltage_V"
                 latest_vals: list[float] = []
+                first_vcol: str | None = None
                 for t in tables:
                     try:
-                        cols = set(_sqlite_columns(conn, t))
-                        use_col = col if col in cols else None
+                        use_col = _values_voltage_col(conn, t)
                         if not use_col:
                             continue
+                        if first_vcol is None:
+                            first_vcol = use_col
                         row = conn.execute(
                             f'SELECT "{use_col}" FROM "{t}" '
                             f'WHERE "{use_col}" IS NOT NULL AND "{use_col}" != \'\' '
@@ -4542,10 +4628,10 @@ def _metrics() -> dict[str, Any]:
                 if tables:
                     t0 = tables[0]
                     try:
-                        cols0 = set(_sqlite_columns(conn, t0))
-                        if col in cols0:
+                        col0 = _values_voltage_col(conn, t0) or first_vcol
+                        if col0:
                             rows = conn.execute(
-                                f'SELECT "{col}" FROM "{t0}" ORDER BY captured_at DESC, id DESC LIMIT 30'
+                                f'SELECT "{col0}" FROM "{t0}" ORDER BY captured_at DESC, id DESC LIMIT 30'
                             ).fetchall()
                             series = []
                             for r in reversed(rows):
@@ -4902,7 +4988,8 @@ def _status_grid(provider: str) -> dict[str, Any]:
                     for t in tables:
                         base_id = int((baseline.get(t) if isinstance(baseline, dict) else 0) or 0)
                         if provider == "values":
-                            cur_id = _sqlite_max_ok_voltage_id(conn, t, "Inverter_Voltage_V")
+                            vcol = _values_voltage_col(conn, t)
+                            cur_id = _sqlite_max_ok_voltage_id(conn, t, vcol) if vcol else _sqlite_max_id(conn, t)
                         else:
                             cur_id = _sqlite_max_id(conn, t)
                         statuses[t] = "ok" if cur_id > base_id else ("pending" if st.get("running") else "fail")
@@ -5127,6 +5214,8 @@ class Handler(BaseHTTPRequestHandler):
                 "GROWATT_PASS",
                 "VALUES_USER",
                 "VALUES_PASS",
+                "VALUES_LOGIN_URL",
+                "VALUES_INSPECTION_URL",
                 "HEADLESS",
                 "BROWSER",
                 "SHINE_DEFAULT_TIMEOUT_MS",
@@ -5620,6 +5709,40 @@ class Handler(BaseHTTPRequestHandler):
                             new_lines[-1] += "\n"
                         new_lines.append(f"{k}={v}\n")
                 
+                # Detectar cambio de credenciales para invalidar sesiones guardadas antiguas
+                def _prev_env_val(key: str) -> str:
+                    cur_v = os.environ.get(key)
+                    if cur_v is not None:
+                        return str(cur_v).strip()
+                    for ln in lines:
+                        st = ln.strip()
+                        if st and not st.startswith("#") and "=" in st:
+                            ek, ev = st.split("=", 1)
+                            if ek.strip() == key:
+                                return ev.strip()
+                    return ""
+
+                reset_providers: list[str] = []
+                if any(k in body and str(body[k]).strip() != _prev_env_val(k) for k in ("VALUES_USER", "VALUES_PASS", "VALUES_LOGIN_URL")):
+                    for fname in ("values.json", "values-cred-hash.txt"):
+                        try:
+                            (STORAGE_DIR / fname).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    reset_providers.append("values")
+                if any(k in body and str(body[k]).strip() != _prev_env_val(k) for k in ("GROWATT_USER", "GROWATT_PASS")):
+                    try:
+                        (STORAGE_DIR / "growatt.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    reset_providers.append("growatt")
+                if any(k in body and str(body[k]).strip() != _prev_env_val(k) for k in ("SHINE_USER", "SHINE_PASS")):
+                    try:
+                        (STORAGE_DIR / "shinemonitor.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    reset_providers.append("shinemonitor")
+
                 with open(env_path, "w", encoding="utf-8") as f:
                     f.writelines(new_lines)
                 
@@ -5627,7 +5750,7 @@ class Handler(BaseHTTPRequestHandler):
                 for k, v in body.items():
                     os.environ[k] = str(v)
                 
-                _json_response(self, 200, {"ok": True})
+                _json_response(self, 200, {"ok": True, "session_reset": reset_providers})
             except Exception as e:
                 _json_response(self, 500, {"error": str(e)})
             return

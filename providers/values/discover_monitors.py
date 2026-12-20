@@ -20,20 +20,12 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
-from .common import (
-    MonitorRef,
-    RunLogger,
-    dump_debug,
-    env_flag,
-    launch_browser,
-    values_login_if_needed,
-    values_open_inspection_from_menu,
-    write_json,
-)
+from .common import MonitorRef, RunLogger, dump_debug, ensure_fresh_storage_state_path, env_flag, launch_browser, values_inspection_url, values_login_if_needed, values_open_inspection_from_menu, write_json
 
 
 def _prepare_inspection(page) -> None:
     """Ejecuta clicks opcionales para abrir/filtrar la lista de monitores.
+# Creado por Luis G.
 
     Se configura con `.env`:
     - VALUES_PREPARE_INSPECTION_CLICKS: lista de selectores separados por `||`
@@ -392,59 +384,62 @@ def main() -> None:
     log = RunLogger(base_dir)
     log.step("Values discovery: iniciar")
 
-    inspection_url = os.getenv("VALUES_INSPECTION_URL")
-    if not inspection_url:
-        raise SystemExit("Falta VALUES_INSPECTION_URL en .env")
-
-    log.ok(".env cargado")
+    inspection_url = values_inspection_url()
+    log.ok(f".env cargado (URL: {inspection_url})")
 
     headless_default = env_flag("HEADLESS", True)
     storage_dir = base_dir / "storage"
     storage_dir.mkdir(parents=True, exist_ok=True)
-    storage_state_path = storage_dir / "values.json"
-    if not storage_state_path.exists():
-        raise SystemExit(
-            "No existe storage/values.json. Ejecuta primero: python values_login.py"
-        )
-
-    log.ok("storageState encontrado (storage/values.json)")
+    state_path = ensure_fresh_storage_state_path(base_dir)
+    if state_path:
+        log.ok("storageState vigente encontrado (storage/values.json)")
+    else:
+        log.step("Sin sesión previa válida o credenciales actualizadas; se hará auto-login in-place")
 
     out_path = storage_dir / "values-monitors.json"
     debug_dir = storage_dir / "values-discover"
 
     max_retries = 3
     for attempt in range(1, max_retries + 1):
-        # Todos los intentos en modo headless
         headless = headless_default
         with sync_playwright() as p:
             log.step(f"Abrir navegador (intento {attempt}/{max_retries}, headless={headless})")
             browser = launch_browser(p, headless=headless)
-            context = browser.new_context(storage_state=str(storage_state_path), ignore_https_errors=True)
+            ctx_state = ensure_fresh_storage_state_path(base_dir) if attempt == 1 else None
+            if ctx_state:
+                context = browser.new_context(storage_state=str(ctx_state), ignore_https_errors=True)
+            else:
+                context = browser.new_context(ignore_https_errors=True)
             page = context.new_page()
             page.set_default_timeout(30_000)
             page.set_default_navigation_timeout(60_000)
 
             try:
-                log.step("Ir a Inspección")
-                page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
+                if ctx_state:
+                    log.step("Ir a Inspección")
+                    page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
+                else:
+                    log.step("Ir a Login de ValueClouds")
+                    from .common import values_login_url
+                    page.goto(values_login_url(), wait_until="domcontentloaded", timeout=60_000)
 
                 log.step("Verificar sesión / auto-login si hace falta")
-                values_login_if_needed(page)
-                if page.url != inspection_url:
+                logged_in = values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
+                if logged_in or "#/system/device" not in (page.url or "").lower():
                     page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
                 log.ok(f"En Inspección: {page.url}")
 
                 log.step("Preparar vista (clicks opcionales)")
                 _prepare_inspection(page)
                 log.ok("Preparación OK")
-                # Espera explícita al selector de Almacenamiento de energía
-                energia_xpath = "/html/body/div[1]/div/div[2]/div[2]/div[2]/div[1]/div[1]/div[2]/div/div[1]/div[1]/div[2]/div/div/span[3]/span"
                 try:
-                    log.step("Esperando sección 'Almacenamiento de energía'...")
-                    page.locator(f"xpath={energia_xpath}").wait_for(state="visible", timeout=60_000)
-                    log.ok("Sección 'Almacenamiento de energía' presente.")
+                    log.step("Esperando contenedor del árbol de equipos...")
+                    page.locator("div.device-detail-tree-box-left, div.el-tree").first.wait_for(
+                        state="attached", timeout=15_000
+                    )
+                    log.ok("Contenedor del árbol presente.")
                 except Exception:
-                    log.warn("No se encontró la sección 'Almacenamiento de energía' tras preparar vista.")
+                    log.warn("No se encontró el árbol tras preparar vista; intentando vía menú.")
 
                 log.step("Entrar a Inspección vía menú (best-effort)")
                 values_open_inspection_from_menu(page)
@@ -502,11 +497,15 @@ def main() -> None:
                 context.close()
                 browser.close()
                 break
-            except Exception:
+            except Exception as exc:
+                err_msg = str(exc or "").lower()
+                is_auth_error = "login fallido" in err_msg or "faltan credenciales" in err_msg
                 dump_debug(page, debug_dir, f"inspection-error-final-{attempt}")
                 log.fail(f"Fallo; artifacts: {debug_dir}")
                 context.close()
                 browser.close()
+                if is_auth_error:
+                    raise
                 if attempt < max_retries:
                     log.warn("Reintentando desde cero...")
                     continue

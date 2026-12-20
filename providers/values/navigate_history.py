@@ -25,14 +25,17 @@ from dotenv import load_dotenv
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+# Creado por Luis G.
 from .common import (
     MonitorRef,
     RunLogger,
     dump_debug,
+    ensure_fresh_storage_state_path,
     env_flag,
     launch_browser,
     read_json,
     safe_identifier,
+    values_inspection_url,
     values_login_if_needed,
     values_open_inspection_from_menu,
 )
@@ -536,9 +539,7 @@ def main() -> None:
     log = RunLogger(base_dir)
     log.step("Values navigate_history: iniciar")
 
-    inspection_url = os.getenv("VALUES_INSPECTION_URL")
-    if not inspection_url:
-        raise SystemExit("Falta VALUES_INSPECTION_URL en .env")
+    inspection_url = values_inspection_url()
 
     headless = env_flag("HEADLESS", True)
     pause_on_fail = env_flag("VALUES_PAUSE_ON_FAIL", False)
@@ -559,10 +560,8 @@ def main() -> None:
     )
 
     storage_dir = base_dir / "storage"
-    storage_state = storage_dir / "values.json"
+    state_path = ensure_fresh_storage_state_path(base_dir)
     monitors_path = storage_dir / "values-monitors.json"
-    if not storage_state.exists():
-        raise SystemExit("No existe storage/values.json. Ejecuta primero: python values_login.py")
     if not monitors_path.exists():
         raise SystemExit(
             "No existe storage/values-monitors.json. Ejecuta primero: python values_discover_monitors.py"
@@ -611,7 +610,10 @@ def main() -> None:
     with sync_playwright() as p:
         log.step("Abrir navegador")
         browser = launch_browser(p, headless=headless)
-        context = browser.new_context(storage_state=str(storage_state), ignore_https_errors=True)
+        if state_path:
+            context = browser.new_context(storage_state=str(state_path), ignore_https_errors=True)
+        else:
+            context = browser.new_context(ignore_https_errors=True)
         page = context.new_page()
         page.set_default_timeout(30_000)
         page.set_default_navigation_timeout(60_000)
@@ -622,8 +624,8 @@ def main() -> None:
             log.step("Ir a Inspección")
             page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
             log.step("Verificar sesión / auto-login si hace falta")
-            values_login_if_needed(page)
-            if page.url != inspection_url:
+            logged_in = values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
+            if logged_in or "#/system/device" not in (page.url or "").lower():
                 page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
             log.ok(f"En Inspección: {page.url}")
 
