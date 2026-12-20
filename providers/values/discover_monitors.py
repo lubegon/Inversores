@@ -105,22 +105,22 @@ def _ensure_energy_storage_tree_open(page) -> None:
     except Exception:
         pass
 
-    # Expandir solo si está cerrado (mirar caret-right/caret-bottom)
+    # Expandir solo si está cerrado y visible (evitar timeout cuando el caret está oculto en V2.48.2.5)
     try:
         content = node.locator(
             "xpath=ancestor::div[contains(@class,'el-tree-node__content')][1]"
         ).first
         exp = content.locator(".el-tree-node__expand-icon").first
-        if exp.count() > 0:
+        if exp.count() > 0 and exp.is_visible():
             cls = (exp.get_attribute("class") or "").lower()
             is_leaf = "is-leaf" in cls
             is_open = "caret-bottom" in cls or "expanded" in cls
             is_closed = "caret-right" in cls
             if is_closed and not is_open and not is_leaf:
                 try:
-                    exp.click(timeout=10_000)
+                    exp.click(timeout=5_000)
                 except Exception:
-                    exp.click(timeout=10_000, force=True)
+                    exp.click(timeout=5_000, force=True)
                 page.wait_for_timeout(700)
     except Exception:
         pass
@@ -130,17 +130,20 @@ def _ensure_energy_storage_tree_open(page) -> None:
         content = node.locator(
             "xpath=ancestor::div[contains(@class,'el-tree-node__content')][1]"
         ).first
-        content.click(timeout=10_000)
+        if content.is_visible():
+            content.click(timeout=8_000)
     except Exception:
         try:
-            content.click(timeout=10_000, force=True)
+            node.click(timeout=5_000, force=True)
         except Exception:
-            node.click(timeout=10_000, force=True)
-    page.wait_for_timeout(500)
+            pass
+    page.wait_for_timeout(1_200)
 
-    # Esperar a que aparezca al menos 1 monitor real bajo ese nodo.
+    # Esperar a que aparezcan monitores en el árbol O filas en la tabla central de dispositivos.
     page.wait_for_function(
         """() => {
+  const tableRows = document.querySelectorAll('.el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr');
+  if (tableRows.length > 0) return true;
   const left = document.querySelector('div.device-detail-tree-box-left');
   if (!left) return false;
   const texts = Array.from(left.querySelectorAll('span.dev_lable2, span.dev_lable1, span.el-tree-node__label'))
@@ -155,7 +158,7 @@ def _ensure_energy_storage_tree_open(page) -> None:
   });
   return filtered.length > 0;
 }""",
-        timeout=60_000,
+        timeout=30_000,
     )
 
 
@@ -376,6 +379,63 @@ def _iter_tree_monitor_names(page) -> list[str]:
     return names
 
 
+def _iter_table_monitor_names(page) -> list[str]:
+    """Lee todos los monitores desde la tabla central paginada de ValueClouds (#/system/device)."""
+    def _read_page() -> tuple[list[str], bool]:
+        res = page.evaluate(
+            """() => {
+                const readFrom = (sel) => Array.from(document.querySelectorAll(sel)).map(tr => {
+                    const redir = tr.querySelector('.eb-redirect');
+                    if (redir) {
+                        const txt = (redir.innerText || redir.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (txt) return txt;
+                    }
+                    const sp = tr.querySelector('span.Spantooltip');
+                    if (sp) {
+                        const txt = (sp.getAttribute('title') || sp.innerText || sp.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (txt) return txt;
+                    }
+                    return '';
+                }).filter(Boolean);
+                let rows = readFrom('.el-table__fixed-body-wrapper tbody tr');
+                if (!rows.length) rows = readFrom('.el-table__body-wrapper tbody tr');
+                const nextBtn = document.querySelector('.el-pagination button.btn-next');
+                const nextDisabled = !nextBtn || nextBtn.disabled;
+                return { rows, nextDisabled };
+            }"""
+        )
+        return list((res or {}).get("rows") or []), bool((res or {}).get("nextDisabled", True))
+
+    names: list[str] = []
+    seen: set[str] = set()
+    for _ in range(50):
+        rows, next_disabled = _read_page()
+        for n in rows:
+            if n not in seen:
+                seen.add(n)
+                names.append(n)
+        if next_disabled:
+            break
+        prev_first = rows[0] if rows else ""
+        nxt = page.locator(".el-pagination button.btn-next").first
+        if nxt.count() == 0 or not nxt.is_visible():
+            break
+        nxt.click(timeout=5_000)
+        try:
+            page.wait_for_function(
+                """(prevFirst) => {
+                    const r = document.querySelector('.el-table__fixed-body-wrapper tbody tr .eb-redirect, .el-table__body-wrapper tbody tr .eb-redirect');
+                    const t = r ? (r.innerText || r.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                    return t && t !== prevFirst;
+                }""",
+                arg=prev_first,
+                timeout=10_000,
+            )
+        except Exception:
+            page.wait_for_timeout(1_200)
+    return names
+
+
 def main() -> None:
 
     base_dir = Path(__file__).resolve().parents[2]
@@ -425,46 +485,66 @@ def main() -> None:
 
                 log.step("Verificar sesión / auto-login si hace falta")
                 logged_in = values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
+                if logged_in:
+                    try:
+                        page.locator(
+                            ".el-menu, .eb-menu, span:has-text('Equipo'), span:has-text('Device')"
+                        ).first.wait_for(state="attached", timeout=20_000)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(1_000)
                 if logged_in or "#/system/device" not in (page.url or "").lower():
                     page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
+                    page.wait_for_timeout(1_500)
                 log.ok(f"En Inspección: {page.url}")
 
                 log.step("Preparar vista (clicks opcionales)")
                 _prepare_inspection(page)
                 log.ok("Preparación OK")
                 try:
-                    log.step("Esperando contenedor del árbol de equipos...")
-                    page.locator("div.device-detail-tree-box-left, div.el-tree").first.wait_for(
-                        state="attached", timeout=15_000
-                    )
-                    log.ok("Contenedor del árbol presente.")
+                    log.step("Esperando tabla o árbol de equipos...")
+                    page.locator(
+                        ".el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr, div.device-detail-tree-box-left"
+                    ).first.wait_for(state="attached", timeout=15_000)
+                    log.ok("Vista de equipos presente.")
                 except Exception:
-                    log.warn("No se encontró el árbol tras preparar vista; intentando vía menú.")
+                    log.warn("No se encontró tabla ni árbol tras preparar vista; intentando vía menú.")
 
-                log.step("Entrar a Inspección vía menú (best-effort)")
-                values_open_inspection_from_menu(page)
-                log.ok("Menú OK (best-effort)")
+                if page.locator("div.device-detail-tree-box-left").count() == 0:
+                    log.step("Entrar a Inspección vía menú (best-effort)")
+                    values_open_inspection_from_menu(page)
+                    log.ok("Menú OK (best-effort)")
+
+                try:
+                    page.locator(
+                        ".el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr"
+                    ).first.wait_for(state="visible", timeout=25_000)
+                except Exception:
+                    pass
 
                 log.step("Esperar carga completa del árbol")
-                _wait_tree_loaded(page, timeout_ms=90_000)
+                _wait_tree_loaded(page, timeout_ms=45_000)
 
-                log.step("Abrir árbol y expandir 'Almacenamiento de energía'")
+                log.step("Seleccionar categoría 'Almacenamiento de energía'")
                 try:
                     _ensure_energy_storage_tree_open(page)
-                    log.ok("Árbol listo")
+                    log.ok("Vista lista")
                 except RuntimeError as e:
-                    dump_debug(page, debug_dir, f"inspection-error-retry-{attempt}")
-                    log.fail(f"Fallo en árbol: {e}. Artifacts: {debug_dir}")
-                    context.close()
-                    browser.close()
-                    if attempt < max_retries:
-                        log.warn("Reintentando desde cero...")
-                        continue
-                    else:
-                        raise
+                    log.warn(f"Aviso en árbol: {e}; intentando lectura desde tabla central.")
 
-                log.step("Leer lista de monitores desde el árbol")
-                unique_names = _iter_tree_monitor_names(page)
+                log.step("Leer lista de monitores (árbol o tabla paginada)")
+                tree_node_count = 0
+                try:
+                    tree_node_count = page.locator("div.device-detail-tree-box-left .el-tree-node").count()
+                except Exception:
+                    tree_node_count = 0
+
+                unique_names: list[str] = []
+                if tree_node_count > 2:
+                    unique_names = _iter_tree_monitor_names(page)
+                if not unique_names:
+                    log.step("Leyendo monitores desde tabla central paginada de ValueClouds...")
+                    unique_names = _iter_table_monitor_names(page)
 
                 if not unique_names:
                     allow_cache = (os.getenv("VALUES_ALLOW_MONITOR_CACHE_FALLBACK") or "").strip() in ("1", "true", "yes", "y")

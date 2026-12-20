@@ -27,6 +27,7 @@ from playwright.sync_api import sync_playwright
 
 # Creado por Luis G.
 from .common import (
+    DEVICE_SEARCH_SELECTOR,
     MonitorRef,
     RunLogger,
     dump_debug,
@@ -103,16 +104,16 @@ def _expand_energy_storage(page) -> None:
                 ".el-tree-node__expand-icon, i.el-icon-caret-right, i.el-icon-caret-bottom"
             ).first
 
-            if exp.count() > 0:
+            if exp.count() > 0 and exp.is_visible():
                 cls = (exp.get_attribute("class") or "").lower()
                 # caret-bottom/expanded => abierto; caret-right => cerrado
                 if "caret-bottom" in cls or "expanded" in cls:
                     is_open = True
                 if not is_open and "caret-right" in cls and "is-leaf" not in cls:
                     try:
-                        exp.click(timeout=10_000)
+                        exp.click(timeout=5_000)
                     except Exception:
-                        exp.click(timeout=10_000, force=True)
+                        exp.click(timeout=5_000, force=True)
                     page.wait_for_timeout(600)
         except Exception:
             pass
@@ -122,12 +123,13 @@ def _expand_energy_storage(page) -> None:
             content = node.first.locator(
                 "xpath=ancestor::div[contains(@class,'el-tree-node__content')][1]"
             ).first
-            content.click(timeout=10_000)
+            if content.is_visible():
+                content.click(timeout=8_000)
         except Exception:
             try:
-                content.click(timeout=10_000, force=True)
+                node.first.click(timeout=5_000, force=True)
             except Exception:
-                node.first.click(timeout=10_000, force=True)
+                pass
         page.wait_for_timeout(500)
         return
 
@@ -152,9 +154,11 @@ def _ensure_energy_storage_tree_open(page, *, wait_monitors: bool = True) -> Non
     if not wait_monitors:
         return
 
-    # Esperar a que aparezca al menos 1 monitor (algo distinto a los nodos del path)
+    # Esperar a que aparezca al menos 3 monitores en el árbol O filas en la tabla central de dispositivos
     page.wait_for_function(
         r"""() => {
+    const tableRows = document.querySelectorAll('.el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr');
+    if (tableRows.length > 0) return true;
     const left = document.querySelector('div.device-detail-tree-box-left');
     if (!left) return false;
     const labels = Array.from(left.querySelectorAll('span.dev_lable2, span.dev_lable1, span.el-tree-node__label'))
@@ -169,7 +173,7 @@ def _ensure_energy_storage_tree_open(page, *, wait_monitors: bool = True) -> Non
     });
     return filtered.length >= 3;
 }""",
-        timeout=60_000,
+        timeout=30_000,
     )
 
 
@@ -390,111 +394,133 @@ def _click_first_fast(page, selectors: list[str], *, timeout_ms: int = 6_000) ->
 
 
 def _open_detail_from_device_list(page, monitor_name: str) -> None:
-    """Abre el detalle del dispositivo desde la tabla `#/system/device`.
-
-    En la vista de lista (tabla), el detalle suele abrirse al hacer click en el
-    nombre (elemento con clase `eb-redirect`) o en el ícono de operación.
-    """
-
-    # 1) Intentar filtrar por búsqueda (más rápido y evita scroll/virtualización).
-    search_input = page.locator(
-        "input[placeholder*='PN or SN or device name'], input[placeholder*='device name']"
-    ).first
-    if search_input.count() > 0:
-        try:
-            search_input.click(timeout=2_000)
-        except Exception:
-            pass
-        try:
-            search_input.fill("")
-        except Exception:
-            pass
-        search_input.fill(monitor_name)
-        # Botón de búsqueda (idioma puede variar)
-        _click_first_fast(page, ["button:has-text('Search')", "button:has-text('Buscar')"], timeout_ms=2_000)
-        page.wait_for_timeout(700)
-
-    # 2) Ubicar el nombre del dispositivo dentro de la tabla y clickear el redirect.
-    name_span = page.locator("span.Spantooltip").filter(has_text=monitor_name).first
-    name_span.wait_for(state="attached", timeout=15_000)
+    """Abre el detalle del dispositivo desde la tabla `#/system/device` usando búsqueda ES/EN."""
+    search_input = page.locator(DEVICE_SEARCH_SELECTOR).first
+    search_input.wait_for(state="visible", timeout=15_000)
     try:
-        name_span.scroll_into_view_if_needed(timeout=10_000)
+        search_input.click(timeout=2_000)
     except Exception:
         pass
+    try:
+        search_input.fill("")
+    except Exception:
+        pass
+    search_input.fill(monitor_name)
 
-    redirect = name_span.locator("xpath=ancestor::*[contains(@class,'eb-redirect')][1]").first
-    if redirect.count() > 0:
+    clicked_search = _click_first_fast(
+        page,
+        ["button:has-text('Buscar')", "button:has-text('Search')"],
+        timeout_ms=3_000,
+    )
+    if not clicked_search:
         try:
-            redirect.click(timeout=10_000)
+            search_input.press("Enter")
         except Exception:
-            redirect.click(timeout=10_000, force=True)
+            pass
+
+    # Esperar coincidencia exacta (o substring) en .eb-redirect
+    try:
+        page.wait_for_function(
+            """(target) => {
+                const tLow = target.trim().toLowerCase();
+                const els = Array.from(document.querySelectorAll('.eb-redirect'));
+                return els.some(e => {
+                    const txt = (e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return txt === tLow || (tLow.length >= 4 && txt.includes(tLow));
+                });
+            }""",
+            arg=monitor_name,
+            timeout=10_000,
+        )
+    except Exception:
+        page.wait_for_timeout(800)
+
+    # Click directo al .eb-redirect visible con coincidencia exacta (prioridad) o parcial
+    clicked = page.evaluate(
+        """(target) => {
+            const tLow = target.trim().toLowerCase();
+            const els = Array.from(document.querySelectorAll('.eb-redirect')).map(e => ({
+                el: e,
+                txt: (e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase(),
+                vis: e.offsetParent !== null,
+            }));
+            const exact = els.find(x => x.txt === tLow && x.vis) || els.find(x => x.txt === tLow);
+            const partial = els.find(x => tLow.length >= 4 && x.txt.includes(tLow) && x.vis) || els.find(x => tLow.length >= 4 && x.txt.includes(tLow));
+            const chosen = exact || partial;
+            if (chosen) {
+                chosen.el.click();
+                return true;
+            }
+            return false;
+        }""",
+        monitor_name,
+    )
+    if clicked:
         return
 
-    # 3) Fallback: click directo al texto.
+    # Fallback Playwright
+    name_span = page.locator(".eb-redirect, span.Spantooltip").filter(has_text=monitor_name).first
+    name_span.wait_for(state="attached", timeout=10_000)
     try:
-        name_span.click(timeout=10_000)
+        name_span.click(timeout=8_000)
     except Exception:
-        name_span.click(timeout=10_000, force=True)
+        name_span.click(timeout=8_000, force=True)
 
 
 def _return_to_device_list(page, inspection_url: str) -> None:
-    """Vuelve a la lista sin recargar cuando sea posible.
+    """Vuelve a la lista de dispositivos sin recargar cuando sea posible."""
 
-    Al usar breadcrumb/menú evitamos que el árbol se colapse por un reload.
-    """
-
-    def _has_left_tree() -> bool:
+    def _on_device_list() -> bool:
         try:
+            si = page.locator(DEVICE_SEARCH_SELECTOR).first
+            if si.count() > 0 and si.is_visible():
+                return True
             left = page.locator("div.device-detail-tree-box-left").first
-            if left.count() == 0:
-                return False
-            # Debe existir el árbol o al menos el contenedor base.
-            return True
+            if left.count() > 0 and left.is_visible():
+                return True
         except Exception:
-            return False
+            pass
+        return False
 
-    # 0) Preferido: volver atrás (SPA) para evitar recargar y perder estado.
-    # Pero ojo: a veces el URL no cambia aunque estemos en detalle/historial.
-    try:
-        if not _has_left_tree():
-            page.go_back(wait_until="domcontentloaded", timeout=15_000)
-            page.wait_for_timeout(350)
-    except Exception:
-        pass
+    if _on_device_list():
+        return
 
-    # 1) Breadcrumb "Lista de dispositivos" (suele estar arriba)
+    # 1) Breadcrumb "Lista de dispositivos" / "Device list" (preferido en Vue SPA)
     if _click_first_visible(
         page,
         [
+            "xpath=//span[contains(@class,'el-breadcrumb__inner') and contains(normalize-space(.), 'Lista de dispositivos')]",
+            "xpath=//span[contains(@class,'el-breadcrumb__inner') and contains(normalize-space(.), 'Device list')]",
             "a:has-text('Lista de dispositivos')",
             "span:has-text('Lista de dispositivos')",
             "a:has-text('Device list')",
             "span:has-text('Device list')",
-            "xpath=//span[contains(@class,'el-breadcrumb__inner') and contains(normalize-space(.), 'Lista de dispositivos')]",
-            "xpath=//span[contains(@class,'el-breadcrumb__inner') and contains(normalize-space(.), 'Device list')]",
         ],
         timeout_ms=4_000,
     ):
-        page.wait_for_timeout(500)
+        try:
+            page.locator(DEVICE_SEARCH_SELECTOR).first.wait_for(state="visible", timeout=8_000)
+            return
+        except Exception:
+            pass
 
-    # 2) Si el árbol/panel izquierdo sigue sin aparecer, re-entrar desde el menú.
-    if not _has_left_tree():
+    # 2) Historial atrás (SPA)
+    if not _on_device_list():
+        try:
+            page.go_back(wait_until="domcontentloaded", timeout=12_000)
+            page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+    # 3) Re-entrar desde el menú lateral
+    if not _on_device_list():
         try:
             values_open_inspection_from_menu(page)
         except Exception:
-            # fallback antiguo: click por texto en el menú lateral
-            _click_first_visible(
-                page,
-                [
-                    "a:has-text('Inspecci')",
-                    "li:has-text('Inspecci')",
-                ],
-                timeout_ms=3_000,
-            )
-            page.wait_for_timeout(500)
+            pass
 
-    # 3) Fallback: navegación directa (aunque el URL sea el mismo, fuerza un refresh del layout)
-    if not _has_left_tree():
+    # 4) Fallback: navegación directa
+    if not _on_device_list():
         page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
         try:
             values_login_if_needed(page)
@@ -505,7 +531,9 @@ def _return_to_device_list(page, inspection_url: str) -> None:
         except Exception:
             pass
 
-    page.locator("div.device-detail-tree-box-left").first.wait_for(state="attached", timeout=60_000)
+    page.locator(
+        f"{DEVICE_SEARCH_SELECTOR}, div.device-detail-tree-box-left"
+    ).first.wait_for(state="attached", timeout=25_000)
 
 
 def _reset_to_inspection_for_next(page, inspection_url: str):

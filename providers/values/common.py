@@ -26,6 +26,12 @@ CRED_HASH_FILENAME = "values-cred-hash.txt"
 
 
 # Creado por Luis G.
+DEVICE_SEARCH_SELECTOR = (
+    "input[placeholder*='nombre del dispositivo'], "
+    "input[placeholder*='Pn, SN'], "
+    "input[placeholder*='PN or SN'], "
+    "input[placeholder*='device name']"
+)
 _PLACEHOLDER_VALUES = {
     "pon_tu_usuario_values",
     "pon_tu_clave_values",
@@ -450,12 +456,18 @@ def values_open_inspection_from_menu(page) -> None:
     """Best-effort: abre 'Equipo' -> 'Inspección de equipos' desde el menú."""
     try:
         url_low = (page.url or "").lower()
-        if (
-            "#/system/device" in url_low
-            and page.locator("div.device-detail-tree-box-left").count() > 0
-            and page.locator("div.el-tree").count() > 0
+        if "#/system/device" in url_low and (
+            page.locator(".el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr").count() > 0
+            or page.locator("div.device-detail-tree-box-left").count() > 0
         ):
             return
+    except Exception:
+        pass
+
+    try:
+        page.locator(
+            ".el-menu, .eb-menu, span:has-text('Equipo'), span:has-text('Device')"
+        ).first.wait_for(state="attached", timeout=15_000)
     except Exception:
         pass
 
@@ -484,7 +496,9 @@ def values_open_inspection_from_menu(page) -> None:
             insp.click(timeout=4_000, force=True)
         page.wait_for_timeout(600)
         try:
-            page.locator("div.el-tree").first.wait_for(state="attached", timeout=15_000)
+            page.locator(
+                ".el-table__body-wrapper tbody tr, div.device-detail-tree-box-left, div.el-tree"
+            ).first.wait_for(state="attached", timeout=15_000)
         except Exception:
             pass
     except Exception:

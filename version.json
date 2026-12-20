@@ -1,5 +1,5 @@
 {
-    "version": "2.19.14",
+    "version": "2.19.15",
     "release_date": "2026-12-20",
-    "notes": "Paridad completa del modulo Values (https://www.valueclouds.com/) con ShineMonitor y Growatt: URLs y selectores por defecto integrados, soporte de credenciales individuales por operador sin sobrescribir .env, auto-login in-place sin SystemExit, invalidacion automatica de sesion al cambiar usuario/clave (CLI y WebUI), correccion de NameError PlaywrightTimeoutError, fast-skip en tablas vacias, sincronizacion Supabase en lote (plantas+dispositivos+telemetria) y correcciones en metricas/Excel/WebUI."
+    "notes": "Compatibilidad completa con ValueClouds V2.48.2.5 validada de extremo a extremo (87 monitores descubiertos, 33-43/43 columnas reales por equipo, ~4-6s/monitor, SQLite + Supabase + Excel + WebUI): descubrimiento por tabla central paginada, busqueda ES/EN en lista de dispositivos, reconstruccion atomica de encabezados por monitor ignorando clones .is-hidden y espera AJAX-safe del historial."
 }

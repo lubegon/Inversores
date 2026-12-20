@@ -45,6 +45,7 @@ _PENDING_VALUES_DEVICES: list[dict[str, Any]] = []
 _PENDING_VALUES_TELEMETRY: list[dict[str, Any]] = []
 
 from .common import (
+    DEVICE_SEARCH_SELECTOR,
     MonitorRef,
     RunLogger,
     connect_db,
@@ -272,55 +273,38 @@ def _filter_row_to_fixed_columns(
 
 
 def _build_elementui_header_map(table) -> dict[str, tuple[str, bool]]:
-    """Construye un mapa normalizado header->(col_class, is_fixed) para ElementUI.
+    """Construye un mapa normalizado header->(col_class, is_fixed) vía una sola llamada JS (<5ms).
 
-    Se calcula 1 vez y se reutiliza entre monitores para acelerar.
+    Ignora encabezados clonados con clase `.is-hidden` dentro de `.el-table__fixed-header-wrapper`
+    para no mapear columnas del cuerpo principal hacia el wrapper fijo vacío.
     """
-
     table = table.first
-    table.wait_for(state="attached", timeout=60_000)
-
-    def _read_header_map(th_locator, *, is_fixed: bool) -> dict[str, tuple[str, bool]]:
-        mapping: dict[str, tuple[str, bool]] = {}
-        try:
-            n = th_locator.count()
-        except Exception:
-            n = 0
-
-        for i in range(n):
-            th = th_locator.nth(i)
-            try:
-                txt = " ".join((th.inner_text() or "").split()).strip()
-            except Exception:
-                txt = ""
-            if not txt:
-                continue
-
-            try:
-                cls = th.get_attribute("class") or ""
-            except Exception:
-                cls = ""
-
-            m = re.search(r"(el-table_\d+_column_\d+)", cls)
-            if not m:
-                continue
-            col_cls = m.group(1)
-
-            nk = _normalize_header_key(txt)
-            if nk and nk not in mapping:
-                mapping[nk] = (col_cls, is_fixed)
-        return mapping
-
-    header_map: dict[str, tuple[str, bool]] = {}
-    fixed_ths = table.locator(".el-table__fixed-header-wrapper th")
-    main_ths = table.locator(".el-table__header-wrapper th")
-
-    header_map.update(_read_header_map(fixed_ths, is_fixed=True))
-    for k, v in _read_header_map(main_ths, is_fixed=False).items():
-        if k not in header_map:
-            header_map[k] = v
-
-    return header_map
+    table.wait_for(state="attached", timeout=20_000)
+    h = table.element_handle()
+    if h is None:
+        return {}
+    raw = h.evaluate(
+        r"""(root) => {
+            const norm = (s) => (s || '').toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+            const readHeaders = (sel, isFixed) => {
+                const out = [];
+                for (const th of root.querySelectorAll(sel)) {
+                    if (th.classList.contains('is-hidden')) continue;
+                    const txt = norm(th.innerText || th.textContent || '');
+                    const m = (th.className || '').match(/(el-table_\d+_column_\d+)/);
+                    if (txt && m) out.push([txt, m[1], isFixed]);
+                }
+                return out;
+            };
+            return readHeaders('.el-table__fixed-header-wrapper th', true)
+                .concat(readHeaders('.el-table__header-wrapper th', false));
+        }"""
+    )
+    mapping: dict[str, tuple[str, bool]] = {}
+    for nk, col_cls, is_fixed in (raw or []):
+        if nk and nk not in mapping:
+            mapping[nk] = (col_cls, bool(is_fixed))
+    return mapping
 
 
 def _extract_first_row_fixed_columns_elementui_cached(
@@ -709,7 +693,7 @@ def main() -> None:
     headless = env_flag("HEADLESS", True)
     turbo = env_flag("VALUES_TURBO", False)
     profile = env_flag("VALUES_PROFILE", False)
-    use_device_list = env_flag("VALUES_USE_DEVICE_LIST", turbo)
+    use_device_list = env_flag("VALUES_USE_DEVICE_LIST", True)
     reset_every_raw = (os.getenv("VALUES_RESET_EVERY") or "").strip()
     try:
         reset_every = int(reset_every_raw) if reset_every_raw else 0
@@ -804,16 +788,51 @@ def main() -> None:
         page.set_default_navigation_timeout(nav_timeout_ms)
 
         try:
-            # Ir a inspección y preparar árbol
-            page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+            # Ir a inspección y preparar vista
+            if state_path:
+                page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+            else:
+                from .common import values_login_url
+                page.goto(values_login_url(), wait_until="domcontentloaded", timeout=nav_timeout_ms)
+
             logged_in = values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
+            if logged_in:
+                try:
+                    page.locator(
+                        ".el-menu, .eb-menu, span:has-text('Equipo'), span:has-text('Device')"
+                    ).first.wait_for(state="attached", timeout=20_000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(1_000)
             if logged_in or "#/system/device" not in (page.url or "").lower():
                 page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-            values_open_inspection_from_menu(page)
+                page.wait_for_timeout(1_500)
+            if page.locator(DEVICE_SEARCH_SELECTOR).count() == 0 and page.locator("div.device-detail-tree-box-left").count() == 0:
+                values_open_inspection_from_menu(page)
 
-            _ensure_energy_storage_tree_open(page)
-            tree = _get_tree_root(page)
-            tree.wait_for(state="attached", timeout=60_000)
+            try:
+                page.locator(
+                    ".el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr, div.device-detail-tree-box-left"
+                ).first.wait_for(state="attached", timeout=25_000)
+            except Exception:
+                pass
+
+            tree_node_count = 0
+            try:
+                tree_node_count = page.locator("div.device-detail-tree-box-left .el-tree-node").count()
+            except Exception:
+                tree_node_count = 0
+
+            if tree_node_count <= 2 and not use_device_list:
+                log.step("Árbol sin nodos hoja en ValueClouds V2.48; activando búsqueda por tabla central.")
+                use_device_list = True
+
+            if not use_device_list:
+                _ensure_energy_storage_tree_open(page)
+                tree = _get_tree_root(page)
+                tree.wait_for(state="attached", timeout=60_000)
+            else:
+                tree = _get_tree_root(page)
 
             elementui_header_map: dict[str, tuple[str, bool]] | None = None
 
@@ -875,12 +894,8 @@ def main() -> None:
                             if use_device_list:
                                 # Si ya estamos en la lista, no forzar retorno (evita coste duplicado).
                                 try:
-                                    in_list = (
-                                        page.locator(
-                                            "input[placeholder*='PN or SN or device name'], input[placeholder*='device name']"
-                                        ).count()
-                                        > 0
-                                    )
+                                    si = page.locator(DEVICE_SEARCH_SELECTOR).first
+                                    in_list = si.count() > 0 and si.is_visible()
                                 except Exception:
                                     in_list = False
                                 if not in_list:
@@ -984,26 +999,32 @@ def main() -> None:
                             except Exception:
                                 pass
 
-                            # Extracción primaria (rápida + alineada): detectar filas o estado vacío sin esperar 60s
+                            # Extracción primaria (rápida + AJAX-safe): esperar filas reales o empty estable sin spinner
                             t5 = time.perf_counter()
                             try:
+                                start_ms = int(time.time() * 1000)
                                 table_state = page.wait_for_function(
-                                    """() => {
+                                    """(startMs) => {
                                         const root = document.querySelector('#maxSeld');
                                         if (!root) return null;
                                         const tables = Array.from(root.querySelectorAll('div.el-table'));
                                         for (const t of tables) {
-                                            if (t.querySelector('.el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr')) {
-                                                return 'has_rows';
+                                            const rows = t.querySelectorAll('.el-table__body-wrapper tbody tr, .el-table__fixed-body-wrapper tbody tr');
+                                            for (const tr of rows) {
+                                                if ((tr.innerText || '').trim()) return 'has_rows';
                                             }
+                                        }
+                                        const masks = Array.from(root.querySelectorAll('.el-loading-mask'));
+                                        if (masks.some(m => m.offsetParent !== null)) return null;
+                                        if (Date.now() - startMs < 4000) return null;
+                                        for (const t of tables) {
                                             const empty = t.querySelector('.el-table__empty-block, .el-table__empty-text');
-                                            if (empty && empty.offsetParent !== null) {
-                                                return 'empty';
-                                            }
+                                            if (empty && empty.offsetParent !== null) return 'empty';
                                         }
                                         return null;
                                     }""",
-                                    timeout=12_000,
+                                    arg=start_ms,
+                                    timeout=15_000,
                                 ).json_value()
                             except Exception:
                                 table_state = "empty"
@@ -1013,8 +1034,8 @@ def main() -> None:
                                 filtered = {k: None for k in VALUES_COLUMNS_TO_EXTRACT}
                                 last_err = None
                                 break
-                            if elementui_header_map is None:
-                                elementui_header_map = _build_elementui_header_map(hist_table)
+                            # Reconstruir header_map por monitor (<5ms JS): Vue incrementa el-table_<N>_column_<M> en cada newDetail
+                            elementui_header_map = _build_elementui_header_map(hist_table)
                             filtered = _extract_first_row_fixed_columns_elementui_cached(
                                 page,
                                 table=hist_table,
@@ -1171,22 +1192,22 @@ def main() -> None:
 
                     # Volver a lista/árbol (debe ser recuperable: el dato ya se insertó)
                     try:
-                        if turbo:
-                            # En turbo: evitar reset pesado siempre; mantener el estado/scroll del árbol.
+                        if use_device_list:
                             _return_to_device_list(page, inspection_url)
-                            if not use_device_list:
-                                try:
-                                    _ensure_energy_storage_tree_open(page, wait_monitors=False)
-                                except Exception:
-                                    pass
-                                tree = _get_tree_root(page)
-                                tree.wait_for(state="attached", timeout=60_000)
+                        elif turbo:
+                            _return_to_device_list(page, inspection_url)
+                            try:
+                                _ensure_energy_storage_tree_open(page, wait_monitors=False)
+                            except Exception:
+                                pass
+                            tree = _get_tree_root(page)
+                            tree.wait_for(state="attached", timeout=30_000)
                         else:
                             tree = _reset_to_inspection_for_next(page, inspection_url)
                     except Exception as e:
                         # Recuperación: reset pesado para dejar listo el siguiente monitor
                         print(f"  WARN: no se pudo volver a lista/árbol: {e} -> reset", flush=True)
-                        tree = _reset_to_inspection_for_next(page, inspection_url)
+                        _return_to_device_list(page, inspection_url)
 
                     dt = time.perf_counter() - t0
                     print(f"  Tiempo monitor: {dt:.1f}s", flush=True)
