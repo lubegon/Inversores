@@ -499,6 +499,7 @@ class SupabaseManager:
                 file_bytes = f.read()
 
             uploaded = False
+            last_err = ""
 
             # Método 1: SDK Oficial (upload con x-upsert o update si ya existe)
             try:
@@ -508,7 +509,8 @@ class SupabaseManager:
                     file_options={"x-upsert": "true", "content-type": content_type},
                 )
                 uploaded = True
-            except Exception:
+            except Exception as e1:
+                last_err = str(e1)
                 try:
                     self.client.storage.from_(self.bucket_name).update(
                         path=dest,
@@ -516,12 +518,13 @@ class SupabaseManager:
                         file_options={"content-type": content_type},
                     )
                     uploaded = True
-                except Exception:
-                    pass
+                except Exception as e2:
+                    last_err = str(e2)
 
-            # Método 2: REST directo si el SDK no completó la subida
+            # Método 2: REST directo (prefiere service_role para evitar 403 RLS)
             if not uploaded:
                 import urllib.request as _urlreq
+                import urllib.error as _urlerr
                 import ssl as _ssl
                 from urllib.parse import quote as _urlquote
 
@@ -534,17 +537,40 @@ class SupabaseManager:
                     "x-upsert": "true",
                 }
                 ctx = _ssl._create_unverified_context()
-                try:
-                    req = _urlreq.Request(storage_url, data=file_bytes, method="POST", headers=headers)
-                    with _urlreq.urlopen(req, timeout=20, context=ctx) as resp:
-                        resp.read()
-                except Exception:
+                for method in ("POST", "PUT"):
                     try:
-                        req2 = _urlreq.Request(storage_url, data=file_bytes, method="PUT", headers=headers)
-                        with _urlreq.urlopen(req2, timeout=20, context=ctx) as resp2:
-                            resp2.read()
-                    except Exception:
-                        pass
+                        req = _urlreq.Request(storage_url, data=file_bytes, method=method, headers=headers)
+                        with _urlreq.urlopen(req, timeout=20, context=ctx) as resp:
+                            resp.read()
+                            if 200 <= getattr(resp, "status", 200) < 300:
+                                uploaded = True
+                                break
+                    except _urlerr.HTTPError as he:
+                        detail = ""
+                        try:
+                            detail = he.read().decode("utf-8", errors="ignore")[:240]
+                        except Exception:
+                            pass
+                        last_err = f"HTTP {he.code}: {detail or he.reason}"
+                    except Exception as re_err:
+                        last_err = str(re_err)
+
+            if not uploaded:
+                if "403" in last_err or "Unauthorized" in last_err or "row-level security" in last_err.lower():
+                    logger.error(
+                        f"[Supabase Storage] Error 403 RLS al subir '{dest}'. "
+                        f"Configura SUPABASE_SERVICE_KEY local o policy de INSERT para 'anon' en bucket '{self.bucket_name}'."
+                    )
+                    log_supabase_activity(
+                        "upload_report",
+                        "error",
+                        f"Error 403 RLS: el bucket '{self.bucket_name}' requiere SUPABASE_SERVICE_KEY o policy INSERT",
+                        "webui",
+                    )
+                else:
+                    logger.error(f"[Supabase Storage] Error subiendo reporte {dest}: {last_err}")
+                    log_supabase_activity("upload_report", "error", f"Error subiendo {dest}: {last_err}", "webui")
+                return None
 
             # Obtener URL pública
             public_url = self.client.storage.from_(self.bucket_name).get_public_url(dest)
@@ -566,18 +592,33 @@ class SupabaseManager:
             return None
 
     def get_report_download_url(self, filename: str) -> str | None:
-        """Obtiene la URL de descarga para un reporte en Supabase Storage."""
+        """Obtiene la URL de descarga para un reporte en Supabase Storage (signed -> public fallback)."""
         if not self.is_enabled():
             return None
+        from urllib.parse import quote as _urlquote
+
+        # 1) Intentar Signed URL de 1 hora (puede fallar con clave anon cuando hay RLS)
         try:
-            # Primero intentar Signed URL de 1 hora
             signed = self.client.storage.from_(self.bucket_name).create_signed_url(filename, 3600)
-            if signed and isinstance(signed, dict) and "signedUrl" in signed:
+            if signed and isinstance(signed, dict) and signed.get("signedUrl"):
                 log_supabase_activity("get_download_url", "success", f"Generada URL firmada para {filename}", "webui")
                 return signed["signedUrl"]
-            # Fallback a URL pública
+        except Exception:
+            pass
+
+        # 2) Fallback limpio a URL pública del bucket
+        try:
             url = self.client.storage.from_(self.bucket_name).get_public_url(filename)
-            log_supabase_activity("get_download_url", "success", f"Generada URL pública para {filename}", "webui")
+            if url:
+                log_supabase_activity("get_download_url", "success", f"Generada URL pública para {filename}", "webui")
+                return url
+        except Exception:
+            pass
+
+        try:
+            quoted = _urlquote(str(filename), safe="/")
+            url = f"{self.url.rstrip('/')}/storage/v1/object/public/{self.bucket_name}/{quoted}"
+            log_supabase_activity("get_download_url", "success", f"Generada URL pública directa para {filename}", "webui")
             return url
         except Exception as exc:
             logger.error(f"[Supabase Storage] Error obteniendo URL para {filename}: {exc}")

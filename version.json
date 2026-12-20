@@ -1,5 +1,5 @@
 {
-    "version": "2.19.16",
+    "version": "2.19.17",
     "release_date": "2026-12-20",
-    "notes": "Gestion segura multi-operador para Values (Configuracion -> Operadores Values): perfiles locales en storage/values_profiles.json (ignorado en Git) con botones Usar/Probar/Eliminar, prueba de acceso aislada sin alterar .env ni sesiones, recarga segura de .env con comillas para claves con simbolos especiales, bloqueo HTTP 409 si se intenta cambiar credenciales durante una captura activa, purga automatica de sesion/lista de monitores/grid al cambiar operador y boton mostrar/ocultar contrasena."
+    "notes": "Correcciones de auditoria integral: fallback automatico a URL publica en Supabase Storage (get_report_download_url) y deteccion real de errores HTTP/RLS en upload_report_file, eliminacion de avisos Bandit High B324 (usedforsecurity=False en sha1) y eliminacion del overflow horizontal de 3px en /report-view para pantallas moviles."
 }

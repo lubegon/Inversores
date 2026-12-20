@@ -52,7 +52,7 @@ def _safe_identifier(value: str) -> str:
 
 
 def _stable_suffix(value: str, *, length: int = 8) -> str:
-    return hashlib.sha1(value.encode("utf-8")).hexdigest()[: max(4, length)]
+    return hashlib.sha1(value.encode("utf-8"), usedforsecurity=False).hexdigest()[: max(4, length)]
 
 
 def monitor_table_name(monitor_name: str) -> str:

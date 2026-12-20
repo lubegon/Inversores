@@ -2664,12 +2664,12 @@ def _render_report_html_view(slot: str = "", autoprint: bool = False) -> str:
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             background: #0f172a;
             color: #f1f5f9;
-            margin: 0;
-            padding: 24px;
+            margin: 0; max-width: 100%; overflow-x: hidden; box-sizing: border-box;
+            padding: 16px;
             font-size: 11px;
         }}
         .no-print {{
-            display: flex;
+            display: flex; flex-wrap: wrap; gap: 10px;
             justify-content: space-between;
             align-items: center;
             background: #1e293b;
@@ -2680,7 +2680,7 @@ def _render_report_html_view(slot: str = "", autoprint: bool = False) -> str:
             box-shadow: 0 4px 12px rgba(0,0,0,0.3);
         }}
         .no-print h2 {{ margin: 0; font-size: 1rem; color: #38bdf8; display: flex; align-items: center; gap: 8px; }}
-        .btn-group {{ display: flex; gap: 10px; }}
+        .btn-group {{ display: flex; gap: 10px; flex-wrap: wrap; }}
         .btn {{
             background: #3b82f6;
             color: #fff;
@@ -2707,7 +2707,7 @@ def _render_report_html_view(slot: str = "", autoprint: bool = False) -> str:
             border-radius: 10px;
             padding: 16px 20px;
             margin-bottom: 24px;
-            display: flex;
+            display: flex; flex-wrap: wrap; gap: 10px;
             justify-content: space-between;
             align-items: center;
         }}
@@ -5879,7 +5879,7 @@ class Handler(BaseHTTPRequestHandler):
 
             now_iso = datetime.now().isoformat(timespec="seconds")
             import hashlib as _hl
-            prof_id = _hl.sha1(user.lower().encode("utf-8")).hexdigest()[:12]
+            prof_id = _hl.sha1(user.lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
             with _profiles_lock:
                 items = _load_values_profiles()
