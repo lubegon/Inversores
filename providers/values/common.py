@@ -127,7 +127,7 @@ def values_cred_fingerprint(user: str, password: str) -> str:
 
 def invalidate_values_session(base_dir: Path) -> None:
     storage_dir = base_dir / "storage"
-    for fname in ("values.json", CRED_HASH_FILENAME):
+    for fname in ("values.json", CRED_HASH_FILENAME, "values-monitors.json", "last-status-grid-values.json"):
         try:
             (storage_dir / fname).unlink(missing_ok=True)
         except Exception:
@@ -450,6 +450,102 @@ def values_login_if_needed(
     if log:
         log.ok(f"Login OK en ValueClouds; sesión guardada en storage/values.json ({user})")
     return True
+
+
+def test_values_credentials(
+    user: str,
+    password: str,
+    *,
+    login_url: str | None = None,
+) -> tuple[bool, str]:
+    """Prueba credenciales de ValueClouds en un contexto aislado sin modificar .env ni storage/."""
+    user = str(user or "").strip()
+    password = str(password or "").strip()
+    if not user or not password:
+        return False, "Debes ingresar usuario y contraseña."
+
+    from playwright.sync_api import sync_playwright
+
+    target_url = (login_url or "").strip() or values_login_url()
+    sel_user = values_sel_user()
+    sel_pass = values_sel_pass()
+    sel_submit = values_sel_submit()
+    headless = env_flag("HEADLESS", True)
+
+    try:
+        with sync_playwright() as p:
+            browser = launch_browser(p, headless=headless)
+            context = browser.new_context(ignore_https_errors=True)
+            page = context.new_page()
+            page.set_default_timeout(20_000)
+            page.set_default_navigation_timeout(45_000)
+            try:
+                page.goto(target_url, wait_until="domcontentloaded", timeout=45_000)
+                user_loc = page.locator(sel_user).first
+                pass_loc = page.locator(sel_pass).first
+                user_loc.wait_for(state="visible", timeout=20_000)
+                pass_loc.wait_for(state="visible", timeout=20_000)
+                user_loc.fill(user)
+                pass_loc.fill(password)
+
+                clicked = False
+                for cand in (
+                    sel_submit,
+                    "form.eb-form button:has-text('Iniciar sesión')",
+                    "form.eb-form button:has-text('Sign in')",
+                    "button:has-text('Iniciar sesión')",
+                    "button:has-text('Sign in')",
+                ):
+                    if not cand:
+                        continue
+                    try:
+                        loc = page.locator(cand).first
+                        if loc.count() > 0 and loc.is_visible():
+                            loc.click(timeout=6_000)
+                            clicked = True
+                            break
+                    except Exception:
+                        continue
+                if not clicked:
+                    pass_loc.press("Enter")
+
+                try:
+                    page.wait_for_function(
+                        """() => {
+                            const href = (location.href || '').toLowerCase();
+                            const inEntry = href.includes('#/entry') || href.includes('entry?redirect');
+                            const pwd = document.querySelector("form.eb-form input[type='password']");
+                            const pwdVisible = !!(pwd && pwd.offsetParent !== null);
+                            if (!inEntry && !pwdVisible) return true;
+                            if (document.querySelector('div.device-detail-tree-box-left, div.el-tree, .el-menu')) return true;
+                            const errEl = document.querySelector('.el-message--error, .el-form-item__error');
+                            if (errEl && (errEl.innerText || '').trim()) return true;
+                            const txt = ((document.body && document.body.innerText) || '').toLowerCase();
+                            if (txt.includes('incorrecta') || txt.includes('incorrect') || txt.includes('wrong') || txt.includes('invalid') || txt.includes('no existe')) {
+                                return true;
+                            }
+                            return false;
+                        }""",
+                        timeout=25_000,
+                    )
+                except Exception:
+                    pass
+
+                page.wait_for_timeout(1_000)
+                if _is_login_screen(page, sel_pass):
+                    return False, _extract_login_error(page)
+                return True, "Acceso válido en ValueClouds."
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+    except Exception as exc:
+        return False, f"Error probando acceso: {type(exc).__name__}: {exc}"
 
 
 def values_open_inspection_from_menu(page) -> None:

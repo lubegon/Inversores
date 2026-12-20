@@ -1008,7 +1008,12 @@ async function initSettings(config) {
         else if (key.includes('TIMEOUT')) ph = 'Ej: 30000 (ms)';
         else if (key.includes('HOST')) ph = 'Ej: 0.0.0.0';
         else if (key.includes('PORT')) ph = 'Ej: 8000';
-        groupHtml += `<div class="setting-row"><label class="setting-label">${key}</label><input type="${type}" class="pro-input setting-input" data-key="${key}" value="${escapeHtml(val)}" placeholder="${ph}"></div>`;
+        const inputHtml = `<input type="${type}" class="pro-input setting-input" data-key="${key}" value="${escapeHtml(val)}" placeholder="${ph}">`;
+        if (type === 'password') {
+          groupHtml += `<div class="setting-row"><label class="setting-label">${key}</label><div class="pass-wrap">${inputHtml}<button type="button" class="pass-eye" title="Mostrar / ocultar contraseña" aria-label="Mostrar u ocultar contraseña">👁️</button></div></div>`;
+        } else {
+          groupHtml += `<div class="setting-row"><label class="setting-label">${key}</label>${inputHtml}</div>`;
+        }
       }
     }
     groupHtml += `</div></div>`;
@@ -1045,6 +1050,37 @@ async function initSettings(config) {
   if (hasOthers) html += otherHtml;
   
   html += `
+    <div class="pro-settings-card" id="values-profiles-card">
+      <div class="card-title">👥 Operadores Values (Cuentas Locales)</div>
+      <div class="card-body">
+        <div style="font-size: 0.78rem; color: #94a3b8; margin-bottom: 10px;" id="vp-active-pill">
+          Operador activo: <strong>${escapeHtml(envMap.VALUES_USER?.value || 'Sin configurar')}</strong>
+        </div>
+        <div class="profile-list" id="vp-list">
+          <div style="font-size: 0.8rem; color: #64748b;">Cargando operadores...</div>
+        </div>
+        <div style="border-top: 1px solid rgba(255,255,255,0.06); padding-top: 12px; margin-top: 10px;">
+          <div style="font-size: 0.8rem; color: #cbd5e1; font-weight: 600; margin-bottom: 8px;">Agregar / Actualizar Operador</div>
+          <div class="setting-row" style="margin-bottom: 10px;">
+            <input type="text" class="pro-input" id="vp-label" placeholder="Nombre / Turno (ej: Ana - Mañana)">
+          </div>
+          <div class="setting-row" style="margin-bottom: 10px;">
+            <input type="text" class="pro-input" id="vp-user" placeholder="Usuario o correo de ValueClouds">
+          </div>
+          <div class="setting-row" style="margin-bottom: 10px;">
+            <div class="pass-wrap">
+              <input type="password" class="pro-input" id="vp-pass" placeholder="Contraseña personal de ValueClouds">
+              <button type="button" class="pass-eye" title="Mostrar / ocultar contraseña" aria-label="Mostrar u ocultar contraseña">👁️</button>
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn-mini" id="vp-btn-test" style="padding: 8px 12px;">Probar acceso</button>
+            <button type="button" class="btn-mini use" id="vp-btn-save" style="padding: 8px 12px;">Guardar y activar</button>
+          </div>
+          <div class="profile-msg" id="vp-msg"></div>
+        </div>
+      </div>
+    </div>
     <div class="pro-settings-card">
       <div class="card-title">☁️ Base de Datos (Supabase)</div>
       <div class="card-body">
@@ -1062,6 +1098,174 @@ async function initSettings(config) {
   </div>`;
   
   container.innerHTML = html;
+
+  container.querySelectorAll('.pass-eye').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const inp = btn.parentElement?.querySelector('input');
+      if (!inp) return;
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+      btn.textContent = inp.type === 'password' ? '👁️' : '🙈';
+    });
+  });
+
+  // --- Gestión local de múltiples operadores de Values ---
+  const vpList = document.getElementById('vp-list');
+  const vpPill = document.getElementById('vp-active-pill');
+  const vpMsg = document.getElementById('vp-msg');
+  const vpLabel = document.getElementById('vp-label');
+  const vpUser = document.getElementById('vp-user');
+  const vpPass = document.getElementById('vp-pass');
+  const vpBtnTest = document.getElementById('vp-btn-test');
+  const vpBtnSave = document.getElementById('vp-btn-save');
+
+  function setVpMsg(text, isErr = false) {
+    if (!vpMsg) return;
+    vpMsg.textContent = text || '';
+    vpMsg.style.color = isErr ? '#fca5a5' : '#4ade80';
+  }
+
+  function syncValuesInputs(activeUser) {
+    const uInp = container.querySelector('.setting-input[data-key="VALUES_USER"]');
+    if (uInp && activeUser !== undefined) uInp.value = activeUser || '';
+    if (vpPill) {
+      vpPill.innerHTML = `Operador activo: <strong>${escapeHtml(activeUser || 'Sin configurar')}</strong>`;
+    }
+  }
+
+  function renderProfiles(profiles, activeUser) {
+    if (activeUser !== undefined) syncValuesInputs(activeUser);
+    if (!vpList) return;
+    if (!Array.isArray(profiles) || profiles.length === 0) {
+      vpList.innerHTML = `<div style="font-size: 0.78rem; color: #64748b;">Aún no hay operadores guardados. Agrega uno abajo para cambiar de cuenta en 1 clic.</div>`;
+      return;
+    }
+    vpList.innerHTML = profiles.map(p => `
+      <div class="profile-row ${p.is_active ? 'is-active' : ''}" data-id="${escapeHtml(p.id)}">
+        <div class="profile-info">
+          <div class="profile-name">${escapeHtml(p.label)} ${p.is_active ? '<span class="profile-badge">ACTIVO</span>' : ''}</div>
+          <div class="profile-user">${escapeHtml(p.user)}</div>
+        </div>
+        <div class="profile-actions">
+          ${p.is_active ? '' : `<button type="button" class="btn-mini use" data-act="use" data-id="${escapeHtml(p.id)}">Usar</button>`}
+          <button type="button" class="btn-mini" data-act="test" data-id="${escapeHtml(p.id)}">Probar</button>
+          <button type="button" class="btn-mini del" data-act="del" data-id="${escapeHtml(p.id)}">Eliminar</button>
+        </div>
+      </div>
+    `).join('');
+
+    vpList.querySelectorAll('button[data-act]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const act = btn.dataset.act;
+        const id = btn.dataset.id;
+        btn.disabled = true;
+        try {
+          if (act === 'use') {
+            setVpMsg('Cambiando operador y limpiando sesión previa...');
+            const r = await fetch('/api/values/profiles/activate', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+            });
+            const j = await r.json();
+            if (!r.ok || !j.ok) {
+              setVpMsg(j.error || 'No se pudo activar el operador.', true);
+            } else {
+              renderProfiles(j.profiles, j.active_user);
+              setVpMsg(`Operador activo cambiado a ${j.active_user}. Sesión renovada.`);
+            }
+          } else if (act === 'test') {
+            setVpMsg('Probando acceso en ValueClouds...');
+            const r = await fetch('/api/values/profiles/test', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+            });
+            const j = await r.json();
+            setVpMsg(j.message || (j.ok ? 'Acceso válido.' : 'Credenciales inválidas.'), !j.ok);
+          } else if (act === 'del') {
+            if (!confirm('¿Eliminar este operador de la lista local?')) return;
+            const r = await fetch('/api/values/profiles/delete', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
+            });
+            const j = await r.json();
+            if (j.ok) {
+              renderProfiles(j.profiles);
+              setVpMsg('Operador eliminado de la lista local.');
+            }
+          }
+        } catch (e) {
+          setVpMsg('Error de conexión con el servidor local.', true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  async function loadProfiles() {
+    try {
+      const resp = await fetch('/api/values/profiles');
+      const data = await resp.json();
+      if (data && data.ok) {
+        renderProfiles(data.profiles || [], data.active_user);
+      }
+    } catch (e) {
+      if (vpList) vpList.innerHTML = `<div style="font-size: 0.78rem; color: #fca5a5;">No se pudieron cargar los operadores.</div>`;
+    }
+  }
+  loadProfiles();
+
+  if (vpBtnTest) {
+    vpBtnTest.addEventListener('click', async () => {
+      const user = (vpUser?.value || '').trim();
+      const password = vpPass?.value || '';
+      if (!user || !password) return setVpMsg('Ingresa usuario y contraseña para probar.', true);
+      vpBtnTest.disabled = true;
+      setVpMsg('Probando acceso en ValueClouds...');
+      try {
+        const r = await fetch('/api/values/profiles/test', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user, password })
+        });
+        const j = await r.json();
+        setVpMsg(j.message || (j.ok ? 'Acceso válido.' : 'Credenciales inválidas.'), !j.ok);
+      } catch (e) {
+        setVpMsg('Error de conexión al probar acceso.', true);
+      } finally {
+        vpBtnTest.disabled = false;
+      }
+    });
+  }
+
+  if (vpBtnSave) {
+    vpBtnSave.addEventListener('click', async () => {
+      const label = (vpLabel?.value || '').trim();
+      const user = (vpUser?.value || '').trim();
+      const password = vpPass?.value || '';
+      if (!user || !password) return setVpMsg('Usuario y contraseña son obligatorios.', true);
+      vpBtnSave.disabled = true;
+      setVpMsg('Guardando y activando operador...');
+      try {
+        const r = await fetch('/api/values/profiles/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ label, user, password, activate: true })
+        });
+        const j = await r.json();
+        if (!r.ok || !j.ok) {
+          if (j.profiles) renderProfiles(j.profiles);
+          setVpMsg(j.error || 'No se pudo activar el operador.', true);
+        } else {
+          renderProfiles(j.profiles, j.active_user);
+          const pInp = container.querySelector('.setting-input[data-key="VALUES_PASS"]');
+          if (pInp) pInp.value = password;
+          if (vpLabel) vpLabel.value = '';
+          if (vpUser) vpUser.value = '';
+          if (vpPass) vpPass.value = '';
+          setVpMsg(`Operador ${j.active_user} guardado y activado. Sesión renovada.`);
+        }
+      } catch (e) {
+        setVpMsg('Error de conexión al guardar operador.', true);
+      } finally {
+        vpBtnSave.disabled = false;
+      }
+    });
+  }
 
   container.querySelectorAll('.neon-toggle').forEach(t => {
     t.addEventListener('click', () => {
@@ -1085,10 +1289,13 @@ async function initSettings(config) {
 
       try {
         const resp = await fetch('/api/settings/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        if (!resp.ok) throw new Error("Server error");
-        const json = await resp.json();
-        if (!json.ok) throw new Error(json.error || "Server error");
-        
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok || !json.ok) {
+          throw new Error(json.error || "Server error");
+        }
+        if (payload.VALUES_USER !== undefined) {
+          loadProfiles();
+        }
         if (Array.isArray(json.session_reset) && json.session_reset.length > 0) {
           btnSave.textContent = `¡Guardado! Sesión renovada`;
         } else {
@@ -1099,11 +1306,11 @@ async function initSettings(config) {
           btnSave.textContent = `Guardar Configuración`;
         }, 3000);
       } catch (err) {
-        btnSave.textContent = `Error al guardar`;
+        btnSave.textContent = err && err.message && err.message !== 'Server error' ? err.message : `Error al guardar`;
         setTimeout(() => {
           btnSave.disabled = false;
           btnSave.textContent = `Guardar Configuración`;
-        }, 3000);
+        }, 4000);
       }
     });
   }

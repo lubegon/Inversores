@@ -1,5 +1,5 @@
 {
-    "version": "2.19.15",
+    "version": "2.19.16",
     "release_date": "2026-12-20",
-    "notes": "Compatibilidad completa con ValueClouds V2.48.2.5 validada de extremo a extremo (87 monitores descubiertos, 33-43/43 columnas reales por equipo, ~4-6s/monitor, SQLite + Supabase + Excel + WebUI): descubrimiento por tabla central paginada, busqueda ES/EN en lista de dispositivos, reconstruccion atomica de encabezados por monitor ignorando clones .is-hidden y espera AJAX-safe del historial."
+    "notes": "Gestion segura multi-operador para Values (Configuracion -> Operadores Values): perfiles locales en storage/values_profiles.json (ignorado en Git) con botones Usar/Probar/Eliminar, prueba de acceso aislada sin alterar .env ni sesiones, recarga segura de .env con comillas para claves con simbolos especiales, bloqueo HTTP 409 si se intenta cambiar credenciales durante una captura activa, purga automatica de sesion/lista de monitores/grid al cambiar operador y boton mostrar/ocultar contrasena."
 }

@@ -20,6 +20,11 @@ storage/shinemonitor.json
 storage/shinemonitor-plants.json
 storage/values.json
 storage/values-monitors.json
+storage/values_profiles.json
+storage/values-cred-hash.txt
+storage/values-after-login.png
+storage/values-discover/
+storage/values-scrape/
 storage/debug-*.png
 storage/debug-*.html
 storage/debug-*.url.txt

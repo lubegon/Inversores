@@ -3773,6 +3773,7 @@ def _start_job(provider: str) -> Job:
     with _jobs_lock:
         _log_base_pos[provider] = 0
 
+    _reload_dotenv_to_environ()
     env = os.environ.copy()
     others_running = _other_running_providers(current=provider)
     # Defaults solo si NO están en el entorno ni en .env.
@@ -5148,6 +5149,166 @@ def _basic_auth_deny(handler: BaseHTTPRequestHandler) -> None:
     handler.wfile.write(b"Unauthorized")
 
 
+_profiles_lock = threading.Lock()
+
+
+def _reload_dotenv_to_environ() -> None:
+    """Recarga .env hacia os.environ para reflejar ediciones manuales sin reiniciar WebUI."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(dotenv_path=BASE_DIR / ".env", override=True)
+    except Exception:
+        pass
+
+
+def _format_dotenv_value(value: Any) -> str:
+    """Formatea un valor para .env protegiendo espacios o símbolos especiales (#, $, =, comillas)."""
+    s = str("" if value is None else value).replace("\r", "").replace("\n", "")
+    if not s:
+        return ""
+    needs_quote = any(ch in s for ch in (" ", "\t", "#", '"', "'", "$", "=")) or s != s.strip()
+    if needs_quote:
+        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return s
+
+
+def _invalidate_provider_session(provider: str) -> None:
+    if provider == "values":
+        for fname in ("values.json", "values-cred-hash.txt", "values-monitors.json", "last-status-grid-values.json"):
+            try:
+                (STORAGE_DIR / fname).unlink(missing_ok=True)
+            except Exception:
+                pass
+    elif provider == "growatt":
+        try:
+            (STORAGE_DIR / "growatt.json").unlink(missing_ok=True)
+        except Exception:
+            pass
+    elif provider == "shinemonitor":
+        try:
+            (STORAGE_DIR / "shinemonitor.json").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _write_env_updates(body: dict[str, Any]) -> tuple[bool, list[str], str | None]:
+    """Actualiza .env de forma segura validando procesos activos e invalidando sesiones viejas."""
+    env_path = BASE_DIR / ".env"
+    lines: list[str] = []
+    if env_path.exists():
+        with open(env_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+    def _prev_env_val(key: str) -> str:
+        for ln in lines:
+            st = ln.strip()
+            if st and not st.startswith("#") and "=" in st:
+                ek, ev = st.split("=", 1)
+                if ek.strip() == key:
+                    val = ev.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                        val = val[1:-1]
+                        if ev.strip().startswith('"'):
+                            val = val.replace('\\"', '"').replace("\\\\", "\\")
+                    return val.strip()
+        cur_v = os.environ.get(key)
+        return str(cur_v).strip() if cur_v is not None else ""
+
+    changed_providers: list[str] = []
+    checks = [
+        ("values", ("VALUES_USER", "VALUES_PASS", "VALUES_LOGIN_URL"), "Values"),
+        ("growatt", ("GROWATT_USER", "GROWATT_PASS"), "Growatt"),
+        ("shinemonitor", ("SHINE_USER", "SHINE_PASS"), "ShineMonitor"),
+    ]
+    for prov_key, keys_tuple, label in checks:
+        if any(k in body and str(body[k]).strip() != _prev_env_val(k) for k in keys_tuple):
+            try:
+                if _job_status(prov_key).get("running"):
+                    return (
+                        False,
+                        [],
+                        f"{label} está ejecutándose en este momento. Detén la captura antes de cambiar de operador.",
+                    )
+            except Exception:
+                pass
+            changed_providers.append(prov_key)
+
+    updated_keys: set[str] = set()
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in body:
+                new_lines.append(f"{key}={_format_dotenv_value(body[key])}\n")
+                updated_keys.add(key)
+            else:
+                new_lines.append(line)
+        else:
+            new_lines.append(line)
+
+    for k, v in body.items():
+        if k not in updated_keys:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
+            new_lines.append(f"{k}={_format_dotenv_value(v)}\n")
+
+    tmp_path = env_path.with_suffix(".env.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+    tmp_path.replace(env_path)
+
+    for k, v in body.items():
+        os.environ[k] = str("" if v is None else v).replace("\r", "").replace("\n", "")
+
+    for prov_key in changed_providers:
+        _invalidate_provider_session(prov_key)
+
+    return True, changed_providers, None
+
+
+def _values_profiles_path() -> Path:
+    return STORAGE_DIR / "values_profiles.json"
+
+
+def _load_values_profiles() -> list[dict[str, Any]]:
+    path = _values_profiles_path()
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="ignore") or "[]")
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict) and str(x.get("user") or "").strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _save_values_profiles(items: list[dict[str, Any]]) -> None:
+    _ensure_storage()
+    path = _values_profiles_path()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _profiles_public_view(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    active_user = (os.environ.get("VALUES_USER") or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    for it in items:
+        u = str(it.get("user") or "").strip()
+        out.append({
+            "id": str(it.get("id") or ""),
+            "label": str(it.get("label") or u).strip(),
+            "user": u,
+            "is_active": bool(active_user and u.lower() == active_user),
+            "has_password": bool(str(it.get("password") or "")),
+            "updated_at": it.get("updated_at") or "",
+        })
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         # Silenciar log ruidoso del servidor
@@ -5207,6 +5368,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
+            _reload_dotenv_to_environ()
             keys = [
                 "SHINE_USER",
                 "SHINE_PASS",
@@ -5254,6 +5416,21 @@ class Handler(BaseHTTPRequestHandler):
                         {"key": k, "label": v["label"], "script": v["script"], "log": v["log"]}
                         for k, v in PROVIDERS.items()
                     ],
+                },
+            )
+            return
+
+        if path == "/api/values/profiles":
+            _reload_dotenv_to_environ()
+            with _profiles_lock:
+                items = _load_values_profiles()
+            _json_response(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "active_user": (os.environ.get("VALUES_USER") or "").strip(),
+                    "profiles": _profiles_public_view(items),
                 },
             )
             return
@@ -5678,81 +5855,146 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/settings/save":
             body = _read_body_json(self)
-            env_path = BASE_DIR / ".env"
-            
             try:
-                # Mantenemos las líneas y comentarios existentes
-                lines = []
-                if env_path.exists():
-                    with open(env_path, "r", encoding="utf-8") as f:
-                        lines = f.readlines()
-                
-                updated_keys = set()
-                new_lines = []
-                for line in lines:
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith("#") and "=" in stripped:
-                        key = stripped.split("=", 1)[0].strip()
-                        if key in body:
-                            new_lines.append(f"{key}={body[key]}\n")
-                            updated_keys.add(key)
-                        else:
-                            new_lines.append(line)
-                    else:
-                        new_lines.append(line)
-                
-                # Añadir claves nuevas al final
-                for k, v in body.items():
-                    if k not in updated_keys:
-                        # Si no terminó con newline, agregar una antes de las nuevas keys
-                        if new_lines and not new_lines[-1].endswith("\n"):
-                            new_lines[-1] += "\n"
-                        new_lines.append(f"{k}={v}\n")
-                
-                # Detectar cambio de credenciales para invalidar sesiones guardadas antiguas
-                def _prev_env_val(key: str) -> str:
-                    cur_v = os.environ.get(key)
-                    if cur_v is not None:
-                        return str(cur_v).strip()
-                    for ln in lines:
-                        st = ln.strip()
-                        if st and not st.startswith("#") and "=" in st:
-                            ek, ev = st.split("=", 1)
-                            if ek.strip() == key:
-                                return ev.strip()
-                    return ""
-
-                reset_providers: list[str] = []
-                if any(k in body and str(body[k]).strip() != _prev_env_val(k) for k in ("VALUES_USER", "VALUES_PASS", "VALUES_LOGIN_URL")):
-                    for fname in ("values.json", "values-cred-hash.txt"):
-                        try:
-                            (STORAGE_DIR / fname).unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                    reset_providers.append("values")
-                if any(k in body and str(body[k]).strip() != _prev_env_val(k) for k in ("GROWATT_USER", "GROWATT_PASS")):
-                    try:
-                        (STORAGE_DIR / "growatt.json").unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                    reset_providers.append("growatt")
-                if any(k in body and str(body[k]).strip() != _prev_env_val(k) for k in ("SHINE_USER", "SHINE_PASS")):
-                    try:
-                        (STORAGE_DIR / "shinemonitor.json").unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                    reset_providers.append("shinemonitor")
-
-                with open(env_path, "w", encoding="utf-8") as f:
-                    f.writelines(new_lines)
-                
-                # Sincronizar os.environ para reflejar los cambios en la UI de inmediato
-                for k, v in body.items():
-                    os.environ[k] = str(v)
-                
+                ok, reset_providers, err = _write_env_updates(body)
+                if not ok:
+                    _json_response(self, 409, {"ok": False, "error": err})
+                    return
                 _json_response(self, 200, {"ok": True, "session_reset": reset_providers})
             except Exception as e:
                 _json_response(self, 500, {"error": str(e)})
+            return
+
+        if parsed.path == "/api/values/profiles/add":
+            body = _read_body_json(self)
+            label = str(body.get("label") or "").strip()
+            user = str(body.get("user") or "").strip()
+            password = str(body.get("password") or "")
+            activate = bool(body.get("activate", True))
+            if not user or not password:
+                _json_response(self, 400, {"ok": False, "error": "Usuario y contraseña son obligatorios."})
+                return
+            if not label:
+                label = user.split("@")[0]
+
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            import hashlib as _hl
+            prof_id = _hl.sha1(user.lower().encode("utf-8")).hexdigest()[:12]
+
+            with _profiles_lock:
+                items = _load_values_profiles()
+                found = False
+                for it in items:
+                    if str(it.get("user") or "").strip().lower() == user.lower():
+                        it["id"] = str(it.get("id") or prof_id)
+                        prof_id = it["id"]
+                        it["label"] = label
+                        it["user"] = user
+                        it["password"] = password
+                        it["updated_at"] = now_iso
+                        found = True
+                        break
+                if not found:
+                    items.append({
+                        "id": prof_id,
+                        "label": label,
+                        "user": user,
+                        "password": password,
+                        "updated_at": now_iso,
+                    })
+                _save_values_profiles(items)
+
+            activated = False
+            reset_providers: list[str] = []
+            if activate:
+                ok, reset_providers, err = _write_env_updates({"VALUES_USER": user, "VALUES_PASS": password})
+                if not ok:
+                    _json_response(
+                        self,
+                        409,
+                        {
+                            "ok": False,
+                            "saved": True,
+                            "profile_id": prof_id,
+                            "error": err,
+                            "profiles": _profiles_public_view(items),
+                        },
+                    )
+                    return
+                activated = True
+
+            _json_response(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "profile_id": prof_id,
+                    "activated": activated,
+                    "active_user": (os.environ.get("VALUES_USER") or "").strip(),
+                    "session_reset": reset_providers,
+                    "profiles": _profiles_public_view(items),
+                },
+            )
+            return
+
+        if parsed.path == "/api/values/profiles/activate":
+            body = _read_body_json(self)
+            prof_id = str(body.get("id") or "").strip()
+            with _profiles_lock:
+                items = _load_values_profiles()
+                prof = next((x for x in items if str(x.get("id") or "") == prof_id), None)
+            if not prof:
+                _json_response(self, 404, {"ok": False, "error": "Operador no encontrado."})
+                return
+            ok, reset_providers, err = _write_env_updates(
+                {"VALUES_USER": prof["user"], "VALUES_PASS": prof["password"]}
+            )
+            if not ok:
+                _json_response(self, 409, {"ok": False, "error": err})
+                return
+            _json_response(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "active_user": prof["user"],
+                    "session_reset": reset_providers,
+                    "profiles": _profiles_public_view(items),
+                },
+            )
+            return
+
+        if parsed.path == "/api/values/profiles/delete":
+            body = _read_body_json(self)
+            prof_id = str(body.get("id") or "").strip()
+            with _profiles_lock:
+                items = _load_values_profiles()
+                new_items = [x for x in items if str(x.get("id") or "") != prof_id]
+                _save_values_profiles(new_items)
+            _json_response(self, 200, {"ok": True, "profiles": _profiles_public_view(new_items)})
+            return
+
+        if parsed.path == "/api/values/profiles/test":
+            body = _read_body_json(self)
+            prof_id = str(body.get("id") or "").strip()
+            user = str(body.get("user") or "").strip()
+            password = str(body.get("password") or "")
+            if prof_id:
+                with _profiles_lock:
+                    items = _load_values_profiles()
+                    prof = next((x for x in items if str(x.get("id") or "") == prof_id), None)
+                if not prof:
+                    _json_response(self, 404, {"ok": False, "message": "Operador no encontrado."})
+                    return
+                user = str(prof.get("user") or "")
+                password = str(prof.get("password") or "")
+            try:
+                from providers.values.common import test_values_credentials
+                login_url = (os.environ.get("VALUES_LOGIN_URL") or "").strip() or None
+                ok, msg = test_values_credentials(user, password, login_url=login_url)
+                _json_response(self, 200, {"ok": ok, "message": msg})
+            except Exception as e:
+                _json_response(self, 500, {"ok": False, "message": str(e)})
             return
 
         if parsed.path == "/api/report/clear":
