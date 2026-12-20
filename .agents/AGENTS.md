@@ -52,6 +52,7 @@ El sistema opera bajo una **Arquitectura Híbrida Local-First** para las ~16 PCs
 ### Uso del Cliente Supabase en Python:
 - Utilizar siempre `from providers.supabase_client import save_telemetry_reading, save_telemetry_readings_batch, save_plant, save_plants_batch, save_device, save_devices_batch, save_plant_event, get_supabase`.
 - En `providers/supabase_validator.py` o cualquier módulo externo, acceder siempre al atributo público `sb.client` (nunca `sb._client`).
+- **Storage resiliente y sin falsos positivos (`upload_report_file` / `get_report_download_url`)**: En `upload_report_file()`, verificar siempre respuesta HTTP `2xx` en el fallback REST (`POST`/`PUT`) y registrar el error real (`403 RLS` si falta `SUPABASE_SERVICE_KEY` o policy `INSERT` para `anon`) retornando `None` en lugar de reportar éxito falso. En `get_report_download_url()`, envolver `create_signed_url()` en `try/except` y hacer fallback automático a `get_public_url()` (y URL pública directa) cuando la clave `anon` reciba `404` por RLS.
 
 ## Agent Skills de Diseño y Maquetación Web
 1. **Skill de Traducción Visual (Framer / Figma a Código):**
@@ -108,14 +109,29 @@ El sistema opera bajo una **Arquitectura Híbrida Local-First** para las ~16 PCs
      - En `_select_plant_and_load_tree`, invocar `getPlantId('plant_...')` directamente vía JavaScript sin hacer `scroll_into_view_if_needed()` sobre ítems de combos ocultos, y solo hacer clic en `dev_tab_selectors` si `tab.count() > 0 and tab.is_visible()` con timeout corto (`2_000ms`).
      - En `_collect_inverters_and_device_anchors`, priorizar nodos hoja (`li.jstree-leaf > a.jstree-anchor`) y deduplicar por `node_id` para no procesar dos veces el mismo inversor.
      - En `_ensure_grid_data` y `_extract_grid_data`, extraer cabeceras (`th`) y celdas (`td`) de forma atómica con una sola llamada JS (`evaluate`) en 1ms en lugar de iterar `td.inner_text()` celda por celda (evitando `Timeout 60000ms exceeded` cuando Kendo Grid refresca el DOM vía AJAX).
-3. **Values (`providers/values/common.py`, `discover_monitors.py` y `scrape_voltage.py`)**:
-   - **Credenciales Individuales por Operador**: Cada trabajador u operador posee su propio usuario y contraseña (`VALUES_USER`, `VALUES_PASS`). Está estrictamente prohibido forzar credenciales fijas o sobreescribir el `.env` local de los operadores al actualizar el sistema.
-   - **Auto-Login Autónomo In-Place (Prohibido `SystemExit` por ausencia de `values.json`)**: Si no existe `storage/values.json` o la sesión expiró/es inválida, el scraper NUNCA debe abortar con `SystemExit`. Debe invocar de forma automática y transparente el inicio de sesión in-place con las credenciales activas del operador (`values_login_if_needed(page)`), generar el archivo de sesión `storage/values.json` y continuar con el scraping sin interrupción.
-   - **Invalidación Automática de Sesión ante Cambio de Clave**: Si el trabajador actualiza sus credenciales en `.env` o a través de la interfaz web (`/api/settings/save`), el sistema debe detectar la modificación (o invalidar/borrar `storage/values.json`) para que el próximo ciclo use de inmediato las nuevas credenciales en lugar de reutilizar cookies o tokens de sesiones anteriores.
-   - **URLs y Selectores con Fallbacks por Defecto en Código**: En `common.py`, se deben definir valores predeterminados seguros para `VALUES_LOGIN_URL`, `VALUES_INSPECTION_URL`, `VALUES_SEL_USER`, `VALUES_SEL_PASS` y `VALUES_SEL_SUBMIT`, garantizando que el scraper funcione correctamente incluso si estas variables están ausentes o comentadas en el archivo `.env`.
+3. **Values (`providers/values/common.py`, `discover_monitors.py`, `navigate_history.py` y `scrape_voltage.py`)**:
+   - **Portal Oficial ValueClouds V2.48.2.5 y Selectores por Defecto**:
+     - `DEFAULT_LOGIN_URL = "https://www.valueclouds.com/#/entry"` (sin CAPTCHA)
+     - `DEFAULT_INSPECTION_URL = "https://www.valueclouds.com/#/system/device"`
+     - Los inputs de login **DEBEN** estar acotados a `form.eb-form` (`DEFAULT_SEL_USER = "form.eb-form input[type='text']"`, `DEFAULT_SEL_PASS = "form.eb-form input[type='password']"`, `DEFAULT_SEL_SUBMIT = "form.eb-form button.eb-button.eb-large.eb-button-widthfull:not(.eb-secondary):not(.eb-borderless)"`), porque la página incluye un input oculto de color de tema (`placeholder="主题色"`) antes del formulario.
+     - En `values_login_if_needed()`, esperar a que el router Vue SPA monte `#/entry` o el layout autenticado antes de asumir sesión activa, y en `values_open_inspection_from_menu()` esperar a que el menú lateral termine de montar tras el login (`#/system` → `#/system/device`).
+   - **Descubrimiento por Tabla Central Paginada y Búsqueda ES/EN**:
+     - En ValueClouds V2.48.2.5, el árbol izquierdo solo contiene 2 categorías (`Mi equipo`, `Almacenamiento de energía`) con el ícono de expansión oculto (`is_visible() == False`). Descubrir los monitores paginando la tabla central vía `_iter_table_monitor_names()` (`.el-table__fixed-body-wrapper` / `.el-table__body-wrapper` `.eb-redirect` + `.el-pagination button.btn-next`).
+     - Mantener `VALUES_USE_DEVICE_LIST=True` por defecto y usar `DEVICE_SEARCH_SELECTOR` con soporte español (`Pn, SN o nombre del dispositivo`) e inglés (`PN or SN or device name`), retornando a la lista vía breadcrumb `Lista de dispositivos` / `Device list`.
+   - **Espera AJAX-Safe del Historial y Mapeo Atómico Sin Clones `.is-hidden`**:
+     - Ignorar `.el-table__empty-block` mientras exista `.el-loading-mask` visible o durante los primeros 4 s de espera al abrir el historial.
+     - Reconstruir `_build_elementui_header_map()` por monitor con una sola llamada JS `evaluate` (<5 ms) **saltando `th.classList.contains('is-hidden')`** dentro de `.el-table__fixed-header-wrapper` (Vue incrementa `el-table_<N>_column_<M>` en cada montaje de `newDetail`).
+   - **Credenciales Individuales por Operador y Perfiles Locales Multi-Operador**:
+     - Cada trabajador posee su propio usuario/clave (`VALUES_USER`, `VALUES_PASS`); prohibido fijar credenciales por defecto o sobrescribir el `.env` local.
+     - Los perfiles locales multi-operador se guardan en `storage/values_profiles.json` (ignorado en `.gitignore` y protegido por `PROTECTED_PATHS`), gestionados desde `/settings` (**"👥 Operadores Values (Cuentas Locales)"**) y endpoints `/api/values/profiles*` (los `GET` nunca devuelven contraseñas).
+     - `test_values_credentials()` valida credenciales en un contexto Playwright aislado sin tocar `.env` ni `storage/`.
+     - Al cambiar credenciales (CLI o WebUI `/api/settings/save` / `/api/values/profiles/activate`): bloquear con **HTTP `409`** si el scraper está corriendo, formatear valores con espacios/símbolos (`#`, `$`, `=`, comillas) mediante `_format_dotenv_value()`, recargar `.env` con `_reload_dotenv_to_environ()` y purgar `values.json`, `values-cred-hash.txt`, `values-monitors.json` y `last-status-grid-values.json`.
+   - **Auto-Login Autónomo In-Place (Prohibido `SystemExit` por ausencia de `values.json`)**: Validar sesión por huella SHA-256 (`values-cred-hash.txt`). Si falta `storage/values.json` o cambiaron las credenciales, autenticar in-place (`values_login_if_needed(page, context=context, base_dir=base_dir, log=log)`), sin reintentar 3 veces ante error de credenciales.
+   - **Sincronización Supabase en Lote y Paridad WebUI/Excel**: Al finalizar el scraping, subir `save_plants_batch` + `save_devices_batch` + `save_telemetry_readings_batch` (solo filas con datos reales, incluyendo `monitor_name`, `device_name` y `table_name`). En `webui_server.py`, resolver columnas reales vía `_values_voltage_col()` (`meta_columns`), chequear `row_timestamp` en `_is_db_row_from_today()`, indexar `monitor_name` / prefijo `m_` en `_fetch_supabase_telemetry_*` y hacer backfill local multi-turno (`_sqlite_values_by_slot`) en `_update_report_values_sheet()`.
    - **Configuración de SQLite**: Mantener `fast_mode = False` por defecto, `timeout=30.0`, `check_same_thread=False` y `PRAGMA busy_timeout=30000` en `connect_db`.
-4. **Reportes y Exportación PDF**:
-   - Utilizar la vista web `/report-view` con estilos `@media print` apaisados y `window.print()`.
+4. **Reportes, Exportación PDF y Seguridad Estática (Bandit)**:
+   - Utilizar la vista web `/report-view` con estilos `@media print` apaisados, `window.print()`, y `max-width: 100%; overflow-x: hidden; box-sizing: border-box;` en `body` (plus `flex-wrap: wrap` en cabecera/botones) para garantizar **`0px` overflow** en móvil (`390×844`).
+   - En hashes `hashlib.sha1(...)` no criptográficos (sufijos de tabla SQLite e IDs de perfil), pasar siempre `usedforsecurity=False` para mantener **Bandit High = 0** (`B324`).
 
 ## Arquitectura de Flujo Desacoplado, Concurrencia SQLite y Logs Atómicos
 - **Scraping Completo Aislado (Sin Bloqueos de Red):**

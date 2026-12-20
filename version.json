@@ -1,5 +1,5 @@
 {
-    "version": "2.19.17",
+    "version": "2.19.18",
     "release_date": "2026-12-20",
-    "notes": "Correcciones de auditoria integral: fallback automatico a URL publica en Supabase Storage (get_report_download_url) y deteccion real de errores HTTP/RLS en upload_report_file, eliminacion de avisos Bandit High B324 (usedforsecurity=False en sha1) y eliminacion del overflow horizontal de 3px en /report-view para pantallas moviles."
+    "notes": "Actualizacion de la memoria del proyecto (.agents/AGENTS.md) con todo lo implementado y verificado en v2.19.14-v2.19.17: ValueClouds V2.48.2.5 (tabla paginada, busqueda ES/EN, AJAX-safe, clones .is-hidden), perfiles locales multi-operador y guardas HTTP 409, fallback URL publica en Supabase Storage, Bandit High=0 (usedforsecurity=False) y responsive 0px overflow en /report-view."
 }
