@@ -1,5 +1,5 @@
 {
-    "version": "2.19.19",
-    "release_date": "2026-12-22",
-    "notes": "Fix Supabase Storage 400 InvalidKey (sanitizacion ASCII de claves como Manana/Mediodia) y anti-spam 403 RLS + policies SQL para bucket reports. Fix diagnostico y recuperacion de Values (log explicito de errores por monitor y fatales, fix _on_device_list en newDetail, espera robusta post-login y turbo=True por defecto). Fix _dotenv_defines en webui_server.py para ignorar valores vacios."
+    "version": "2.19.20",
+    "release_date": "2026-12-25",
+    "notes": "Actualizacion de la memoria del proyecto (.agents/AGENTS.md) con las reglas de v2.19.19: sanitizacion ASCII y politicas RLS de Supabase Storage (bucket reports para rol anon), anti-spam 403 RLS, diagnostico/recuperacion explicita y VALUES_TURBO=True en Values, y manejo de claves vacias en _dotenv_defines/_start_job."
 }
