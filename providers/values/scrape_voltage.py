@@ -48,6 +48,7 @@ from .common import (
     DEVICE_SEARCH_SELECTOR,
     MonitorRef,
     RunLogger,
+    _is_login_screen,
     connect_db,
     dump_debug,
     ensure_fresh_storage_state_path,
@@ -59,6 +60,7 @@ from .common import (
     values_inspection_url,
     values_login_if_needed,
     values_open_inspection_from_menu,
+    values_sel_pass,
     monitor_table_name,
     read_json,
     safe_identifier,
@@ -691,7 +693,7 @@ def main() -> None:
     cell_sel = os.getenv("VALUES_SEL_HISTORY_CELLS") or "td .cell"
 
     headless = env_flag("HEADLESS", True)
-    turbo = env_flag("VALUES_TURBO", False)
+    turbo = env_flag("VALUES_TURBO", True)
     profile = env_flag("VALUES_PROFILE", False)
     use_device_list = env_flag("VALUES_USE_DEVICE_LIST", True)
     reset_every_raw = (os.getenv("VALUES_RESET_EVERY") or "").strip()
@@ -807,8 +809,27 @@ def main() -> None:
             if logged_in or "#/system/device" not in (page.url or "").lower():
                 page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
                 page.wait_for_timeout(1_500)
-            if page.locator(DEVICE_SEARCH_SELECTOR).count() == 0 and page.locator("div.device-detail-tree-box-left").count() == 0:
+
+            search_ready = False
+            try:
+                page.locator(DEVICE_SEARCH_SELECTOR).first.wait_for(state="visible", timeout=12_000)
+                search_ready = True
+            except Exception:
+                search_ready = False
+
+            if not search_ready:
                 values_open_inspection_from_menu(page)
+                try:
+                    page.locator(DEVICE_SEARCH_SELECTOR).first.wait_for(state="visible", timeout=10_000)
+                    search_ready = True
+                except Exception:
+                    page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                    try:
+                        page.locator(
+                            f"{DEVICE_SEARCH_SELECTOR}, .el-table__body-wrapper tbody tr, div.device-detail-tree-box-left"
+                        ).first.wait_for(state="attached", timeout=20_000)
+                    except Exception:
+                        pass
 
             try:
                 page.locator(
@@ -827,12 +848,24 @@ def main() -> None:
                 log.step("Árbol sin nodos hoja en ValueClouds V2.48; activando búsqueda por tabla central.")
                 use_device_list = True
 
+            # Alinear filtro de categoría con discover_monitors.py (best-effort)
+            try:
+                _ensure_energy_storage_tree_open(page, wait_monitors=False)
+            except Exception:
+                pass
+
             if not use_device_list:
                 _ensure_energy_storage_tree_open(page)
                 tree = _get_tree_root(page)
                 tree.wait_for(state="attached", timeout=60_000)
             else:
                 tree = _get_tree_root(page)
+
+            log.ok(
+                f"Vista lista en {page.url} | monitores={len(monitors)} | "
+                f"modo={'lista' if use_device_list else 'arbol'} | "
+                f"tree_nodes={tree_node_count} | turbo={turbo}"
+            )
 
             elementui_header_map: dict[str, tuple[str, bool]] | None = None
 
@@ -851,6 +884,11 @@ def main() -> None:
                 if tree_max_steps is not None:
                     print(f"VALUES_TREE_MAX_STEPS={tree_max_steps}: override max_steps búsqueda árbol", flush=True)
 
+            ok_count = 0
+            no_data_count = 0
+            err_count = 0
+            consecutive_errors = 0
+
             for idx, mon in enumerate(monitors, start=1):
                 mon_key = mon.external_id or mon.name
                 table_name = monitor_table_name(mon_key)
@@ -859,14 +897,17 @@ def main() -> None:
                 print(f"[{idx}/{len(monitors)}] {mon.name}", flush=True)
 
                 try:
-                    if "#/entry" in (page.url or "").lower():
+                    if _is_login_screen(page, values_sel_pass()):
                         log.warn("Sesión expirada en Values durante recorrido. Re-autenticando in-place...")
                         values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
                         page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-                        values_open_inspection_from_menu(page)
-                        _ensure_energy_storage_tree_open(page)
+                        _return_to_device_list(page, inspection_url, require_search_input=use_device_list)
+                        try:
+                            _ensure_energy_storage_tree_open(page, wait_monitors=False)
+                        except Exception:
+                            pass
 
-                    # En turbo, intentar el flujo rápido y, si falla, hacer reset pesado 1 vez.
+                    # En turbo, intentar el flujo rápido y, si falla, hacer reset 1 vez.
                     max_attempts = 2 if turbo else 1
                     last_err: Exception | None = None
 
@@ -883,11 +924,14 @@ def main() -> None:
                             t_ready = 0.0
                             t_extract = 0.0
 
-                            # Si venimos de un fallo, o forzamos reset periódico, reconstruir árbol.
+                            # Si venimos de un fallo, o forzamos reset periódico, volver a la vista limpia.
                             if attempt > 1 or (turbo and reset_every > 0 and idx % reset_every == 0):
-                                tree = _reset_to_inspection_for_next(page, inspection_url)
+                                if use_device_list:
+                                    _return_to_device_list(page, inspection_url, require_search_input=True)
+                                else:
+                                    tree = _reset_to_inspection_for_next(page, inspection_url)
 
-                            # Seleccionar monitor en el árbol
+                            # Seleccionar monitor en la tabla central o en el árbol
                             max_steps = tree_max_steps if tree_max_steps is not None else 120
                             t1 = time.perf_counter()
                             opened_from_list = False
@@ -895,19 +939,24 @@ def main() -> None:
                                 # Si ya estamos en la lista, no forzar retorno (evita coste duplicado).
                                 try:
                                     si = page.locator(DEVICE_SEARCH_SELECTOR).first
-                                    in_list = si.count() > 0 and si.is_visible()
+                                    in_list = (
+                                        "newdetail" not in (page.url or "").lower()
+                                        and si.count() > 0
+                                        and si.is_visible()
+                                    )
                                 except Exception:
                                     in_list = False
                                 if not in_list:
-                                    try:
-                                        _return_to_device_list(page, inspection_url)
-                                    except Exception:
-                                        pass
-                                try:
+                                    _return_to_device_list(page, inspection_url, require_search_input=True)
+                                if tree_node_count <= 2:
                                     _open_detail_from_device_list(page, mon.name)
                                     opened_from_list = True
-                                except Exception:
-                                    opened_from_list = False
+                                else:
+                                    try:
+                                        _open_detail_from_device_list(page, mon.name)
+                                        opened_from_list = True
+                                    except Exception:
+                                        opened_from_list = False
 
                             if not opened_from_list:
                                 # Refrescar el árbol en caso de que el DOM haya cambiado.
@@ -1166,6 +1215,11 @@ def main() -> None:
                     conn.commit()
 
                     # Confirmación + métrica de completitud
+                    if non_empty > 0:
+                        ok_count += 1
+                    else:
+                        no_data_count += 1
+                    consecutive_errors = 0
                     try:
                         from providers.system_logger import log_sys_event
                         if non_empty > 0:
@@ -1193,9 +1247,9 @@ def main() -> None:
                     # Volver a lista/árbol (debe ser recuperable: el dato ya se insertó)
                     try:
                         if use_device_list:
-                            _return_to_device_list(page, inspection_url)
+                            _return_to_device_list(page, inspection_url, require_search_input=True)
                         elif turbo:
-                            _return_to_device_list(page, inspection_url)
+                            _return_to_device_list(page, inspection_url, require_search_input=False)
                             try:
                                 _ensure_energy_storage_tree_open(page, wait_monitors=False)
                             except Exception:
@@ -1205,26 +1259,67 @@ def main() -> None:
                         else:
                             tree = _reset_to_inspection_for_next(page, inspection_url)
                     except Exception as e:
-                        # Recuperación: reset pesado para dejar listo el siguiente monitor
+                        # Recuperación: volver a la lista/árbol para dejar listo el siguiente monitor
                         print(f"  WARN: no se pudo volver a lista/árbol: {e} -> reset", flush=True)
-                        _return_to_device_list(page, inspection_url)
+                        try:
+                            _return_to_device_list(page, inspection_url, require_search_input=use_device_list)
+                        except Exception:
+                            pass
 
                     dt = time.perf_counter() - t0
                     print(f"  Tiempo monitor: {dt:.1f}s", flush=True)
-                except Exception:
+                except Exception as exc:
                     conn.rollback()
-                    dump_debug(page, debug_dir, f"{safe_identifier(mon.name)}-error")
-                    print(f"  ERROR: ver artifacts en {debug_dir}")
-                    # Preparar el contexto para que el siguiente monitor no herede un árbol roto.
+                    err_count += 1
+                    consecutive_errors += 1
+                    err_msg_raw = str(exc) or ""
+                    err_first = err_msg_raw.splitlines()[0] if err_msg_raw else ""
+                    err_summary = f"{type(exc).__name__}: {err_first}"[:240]
+                    log.fail(f"[{idx}/{len(monitors)}] {mon.name} -> {err_summary} (url={page.url})")
                     try:
-                        tree = _reset_to_inspection_for_next(page, inspection_url)
+                        from providers.system_logger import log_sys_event
+                        log_sys_event(
+                            "ERROR",
+                            "SCRAPER",
+                            f"[ERROR] Values {idx}/{len(monitors)}: {mon.name} | {err_summary}",
+                        )
+                    except Exception:
+                        pass
+                    dump_debug(page, debug_dir, f"{safe_identifier(mon.name)}-error")
+                    print(f"  ERROR: {err_summary} | ver artifacts en {debug_dir}", flush=True)
+                    # Preparar el contexto para que el siguiente monitor no herede una vista rota.
+                    try:
+                        if _is_login_screen(page, values_sel_pass()) or consecutive_errors >= 3:
+                            page.goto(inspection_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                            values_login_if_needed(page, context=context, base_dir=base_dir, log=log)
+                            _return_to_device_list(page, inspection_url, require_search_input=use_device_list)
+                            try:
+                                _ensure_energy_storage_tree_open(page, wait_monitors=False)
+                            except Exception:
+                                pass
+                            consecutive_errors = 0
+                        elif use_device_list:
+                            _return_to_device_list(page, inspection_url, require_search_input=True)
+                        else:
+                            tree = _reset_to_inspection_for_next(page, inspection_url)
                     except Exception:
                         try:
                             page.goto(inspection_url, wait_until="domcontentloaded", timeout=60_000)
-                            tree = _get_tree_root(page)
+                            if not use_device_list:
+                                tree = _get_tree_root(page)
                         except Exception:
                             pass
                     continue
+
+            log.ok(
+                f"Resumen Values: ok={ok_count}, sin_datos={no_data_count}, "
+                f"errores={err_count} de {len(monitors)}"
+            )
+
+        except Exception as fatal_exc:
+            dump_debug(page, debug_dir, "scrape-fatal-error")
+            log.fail(f"Error fatal en Values scrape: {type(fatal_exc).__name__}: {fatal_exc} (url={page.url})")
+            raise
 
         finally:
             context.close()

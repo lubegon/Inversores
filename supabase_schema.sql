@@ -80,3 +80,27 @@ CREATE POLICY "Permitir insercion total de eventos" ON public.plant_events FOR A
 
 -- Instala o activa el Bucket de Almacenamiento en Supabase Storage (Nombre: 'reports')
 -- Puedes crearlo manualmente desde la consola de Supabase -> Storage -> New Bucket -> 'reports' (Public o Private con Signed URLs).
+
+-- 6. Bucket de Storage 'reports' y políticas RLS para las PCs operativas (rol anon)
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('reports', 'reports', true)
+ON CONFLICT (id) DO UPDATE SET public = true;
+
+DROP POLICY IF EXISTS "Permitir lectura publica bucket reports" ON storage.objects;
+CREATE POLICY "Permitir lectura publica bucket reports"
+    ON storage.objects FOR SELECT
+    TO anon, authenticated
+    USING (bucket_id = 'reports');
+
+DROP POLICY IF EXISTS "Permitir subida anon bucket reports" ON storage.objects;
+CREATE POLICY "Permitir subida anon bucket reports"
+    ON storage.objects FOR INSERT
+    TO anon, authenticated
+    WITH CHECK (bucket_id = 'reports');
+
+DROP POLICY IF EXISTS "Permitir actualizacion anon bucket reports" ON storage.objects;
+CREATE POLICY "Permitir actualizacion anon bucket reports"
+    ON storage.objects FOR UPDATE
+    TO anon, authenticated
+    USING (bucket_id = 'reports')
+    WITH CHECK (bucket_id = 'reports');

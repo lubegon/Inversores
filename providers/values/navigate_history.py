@@ -418,10 +418,12 @@ def _open_detail_from_device_list(page, monitor_name: str) -> None:
         except Exception:
             pass
 
-    # Esperar coincidencia exacta (o substring) en .eb-redirect
+    # Esperar a que desaparezca el spinner de carga y aparezca coincidencia en .eb-redirect
     try:
         page.wait_for_function(
             """(target) => {
+                const masks = Array.from(document.querySelectorAll('.el-loading-mask'));
+                if (masks.some(m => m.offsetParent !== null)) return false;
                 const tLow = target.trim().toLowerCase();
                 const els = Array.from(document.querySelectorAll('.eb-redirect'));
                 return els.some(e => {
@@ -430,7 +432,7 @@ def _open_detail_from_device_list(page, monitor_name: str) -> None:
                 });
             }""",
             arg=monitor_name,
-            timeout=10_000,
+            timeout=8_000,
         )
     except Exception:
         page.wait_for_timeout(800)
@@ -460,24 +462,32 @@ def _open_detail_from_device_list(page, monitor_name: str) -> None:
 
     # Fallback Playwright
     name_span = page.locator(".eb-redirect, span.Spantooltip").filter(has_text=monitor_name).first
-    name_span.wait_for(state="attached", timeout=10_000)
     try:
-        name_span.click(timeout=8_000)
-    except Exception:
-        name_span.click(timeout=8_000, force=True)
+        name_span.wait_for(state="attached", timeout=10_000)
+        try:
+            name_span.click(timeout=8_000)
+        except Exception:
+            name_span.click(timeout=8_000, force=True)
+    except Exception as exc:
+        raise PlaywrightTimeoutError(
+            f"Monitor '{monitor_name}' no apareció en la tabla central (url={page.url})"
+        ) from exc
 
 
-def _return_to_device_list(page, inspection_url: str) -> None:
+def _return_to_device_list(page, inspection_url: str, *, require_search_input: bool = True) -> None:
     """Vuelve a la lista de dispositivos sin recargar cuando sea posible."""
 
     def _on_device_list() -> bool:
         try:
+            if "newdetail" in (page.url or "").lower():
+                return False
             si = page.locator(DEVICE_SEARCH_SELECTOR).first
             if si.count() > 0 and si.is_visible():
                 return True
-            left = page.locator("div.device-detail-tree-box-left").first
-            if left.count() > 0 and left.is_visible():
-                return True
+            if not require_search_input:
+                left = page.locator("div.device-detail-tree-box-left").first
+                if left.count() > 0 and left.is_visible():
+                    return True
         except Exception:
             pass
         return False
@@ -531,9 +541,12 @@ def _return_to_device_list(page, inspection_url: str) -> None:
         except Exception:
             pass
 
-    page.locator(
-        f"{DEVICE_SEARCH_SELECTOR}, div.device-detail-tree-box-left"
-    ).first.wait_for(state="attached", timeout=25_000)
+    if require_search_input:
+        page.locator(DEVICE_SEARCH_SELECTOR).first.wait_for(state="visible", timeout=20_000)
+    else:
+        page.locator(
+            f"{DEVICE_SEARCH_SELECTOR}, div.device-detail-tree-box-left"
+        ).first.wait_for(state="attached", timeout=25_000)
 
 
 def _reset_to_inspection_for_next(page, inspection_url: str):

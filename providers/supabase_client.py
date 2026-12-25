@@ -49,6 +49,20 @@ def _get_version() -> str:
         return "1.0.0"
 
 
+def _sanitize_storage_key(name: str) -> str:
+    """Normaliza una clave de objeto para Supabase Storage a ASCII seguro."""
+    import re
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(name or ""))
+    ascii_only = "".join(ch for ch in raw if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^A-Za-z0-9._/ -]+", "_", ascii_only)
+    cleaned = re.sub(r"[ ]+", " ", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned)
+    cleaned = cleaned.strip().lstrip("/")
+    return cleaned or "report.xlsx"
+
+
 DEFAULT_SUPABASE_URL = "https://zlepfamahxmplaocfcwx.supabase.co"
 DEFAULT_SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpsZXBmYW1haHhtcGxhb2NmY3d4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODYwNDcwMDMsImV4cCI6MjEwMTYyMzAwM30.JU3NLceSoNLZ434yM0X32IQjPB5_RLG_wEArTQ7EFHE"
 
@@ -151,6 +165,7 @@ class SupabaseManager:
 
         self.client: Any = None
         self._disabled_warned: bool = False
+        self._rls_storage_warned: bool = False
 
         if HAS_SUPABASE_LIB and self.url and self.key:
             try:
@@ -489,7 +504,7 @@ class SupabaseManager:
             log_supabase_activity("upload_report", "error", f"Archivo no existe o vacio: {file_path}", "webui")
             return None
 
-        dest = destination_name or path.name
+        dest = _sanitize_storage_key(destination_name or path.name)
         content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         if str(dest).lower().endswith(".csv"):
             content_type = "text/csv"
@@ -557,16 +572,23 @@ class SupabaseManager:
 
             if not uploaded:
                 if "403" in last_err or "Unauthorized" in last_err or "row-level security" in last_err.lower():
-                    logger.error(
-                        f"[Supabase Storage] Error 403 RLS al subir '{dest}'. "
-                        f"Configura SUPABASE_SERVICE_KEY local o policy de INSERT para 'anon' en bucket '{self.bucket_name}'."
-                    )
-                    log_supabase_activity(
-                        "upload_report",
-                        "error",
-                        f"Error 403 RLS: el bucket '{self.bucket_name}' requiere SUPABASE_SERVICE_KEY o policy INSERT",
-                        "webui",
-                    )
+                    if not self._rls_storage_warned:
+                        self._rls_storage_warned = True
+                        logger.error(
+                            f"[Supabase Storage] Error 403 RLS al subir '{dest}'. "
+                            f"Configura SUPABASE_SERVICE_KEY local o policy de INSERT para 'anon' en bucket '{self.bucket_name}'."
+                        )
+                        log_supabase_activity(
+                            "upload_report",
+                            "error",
+                            f"Error 403 RLS: el bucket '{self.bucket_name}' requiere SUPABASE_SERVICE_KEY o policy INSERT",
+                            "webui",
+                        )
+                    else:
+                        logger.warning(
+                            f"[Supabase Storage] Omitiendo subida '{dest}' "
+                            f"(403 RLS pendiente de policy en bucket '{self.bucket_name}')"
+                        )
                 else:
                     logger.error(f"[Supabase Storage] Error subiendo reporte {dest}: {last_err}")
                     log_supabase_activity("upload_report", "error", f"Error subiendo {dest}: {last_err}", "webui")
@@ -580,12 +602,19 @@ class SupabaseManager:
         except Exception as exc:
             err_msg = str(exc)
             if "403" in err_msg or "Unauthorized" in err_msg or "row-level security" in err_msg.lower():
-                logger.error(
-                    f"[Supabase Storage] Error 403 RLS al subir '{dest}'. "
-                    f"Ve a Supabase Dashboard → Storage → {self.bucket_name} → Policies "
-                    f"y agrega una policy de INSERT para el rol 'anon'."
-                )
-                log_supabase_activity("upload_report", "error", f"Error 403 RLS: el bucket '{self.bucket_name}' requiere policy de INSERT para anon", "webui")
+                if not self._rls_storage_warned:
+                    self._rls_storage_warned = True
+                    logger.error(
+                        f"[Supabase Storage] Error 403 RLS al subir '{dest}'. "
+                        f"Ve a Supabase Dashboard → Storage → {self.bucket_name} → Policies "
+                        f"y agrega una policy de INSERT para el rol 'anon'."
+                    )
+                    log_supabase_activity("upload_report", "error", f"Error 403 RLS: el bucket '{self.bucket_name}' requiere policy de INSERT para anon", "webui")
+                else:
+                    logger.warning(
+                        f"[Supabase Storage] Omitiendo subida '{dest}' "
+                        f"(403 RLS pendiente de policy en bucket '{self.bucket_name}')"
+                    )
             else:
                 logger.error(f"[Supabase Storage] Error subiendo reporte {dest}: {exc}")
                 log_supabase_activity("upload_report", "error", f"Error subiendo {dest}: {exc}", "webui")
@@ -597,32 +626,34 @@ class SupabaseManager:
             return None
         from urllib.parse import quote as _urlquote
 
+        safe_name = _sanitize_storage_key(filename)
+
         # 1) Intentar Signed URL de 1 hora (puede fallar con clave anon cuando hay RLS)
         try:
-            signed = self.client.storage.from_(self.bucket_name).create_signed_url(filename, 3600)
+            signed = self.client.storage.from_(self.bucket_name).create_signed_url(safe_name, 3600)
             if signed and isinstance(signed, dict) and signed.get("signedUrl"):
-                log_supabase_activity("get_download_url", "success", f"Generada URL firmada para {filename}", "webui")
+                log_supabase_activity("get_download_url", "success", f"Generada URL firmada para {safe_name}", "webui")
                 return signed["signedUrl"]
         except Exception:
             pass
 
         # 2) Fallback limpio a URL pública del bucket
         try:
-            url = self.client.storage.from_(self.bucket_name).get_public_url(filename)
+            url = self.client.storage.from_(self.bucket_name).get_public_url(safe_name)
             if url:
-                log_supabase_activity("get_download_url", "success", f"Generada URL pública para {filename}", "webui")
+                log_supabase_activity("get_download_url", "success", f"Generada URL pública para {safe_name}", "webui")
                 return url
         except Exception:
             pass
 
         try:
-            quoted = _urlquote(str(filename), safe="/")
+            quoted = _urlquote(str(safe_name), safe="/")
             url = f"{self.url.rstrip('/')}/storage/v1/object/public/{self.bucket_name}/{quoted}"
-            log_supabase_activity("get_download_url", "success", f"Generada URL pública directa para {filename}", "webui")
+            log_supabase_activity("get_download_url", "success", f"Generada URL pública directa para {safe_name}", "webui")
             return url
         except Exception as exc:
-            logger.error(f"[Supabase Storage] Error obteniendo URL para {filename}: {exc}")
-            log_supabase_activity("get_download_url", "error", f"Error obteniendo URL para {filename}: {exc}", "webui")
+            logger.error(f"[Supabase Storage] Error obteniendo URL para {safe_name}: {exc}")
+            log_supabase_activity("get_download_url", "error", f"Error obteniendo URL para {safe_name}: {exc}", "webui")
             return None
 
     def clean_old_records(self, days_to_keep: int = 3) -> bool:

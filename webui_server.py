@@ -71,8 +71,8 @@ def _dotenv_defines(key: str) -> bool:
                 line = line[len("export ") :].lstrip()
             if "=" not in line:
                 continue
-            k = line.split("=", 1)[0].strip()
-            if k == key:
+            k, v = line.split("=", 1)
+            if k.strip() == key and v.strip().strip('"').strip("'") != "":
                 return True
     except Exception:
         return False
@@ -3776,29 +3776,29 @@ def _start_job(provider: str) -> Job:
     _reload_dotenv_to_environ()
     env = os.environ.copy()
     others_running = _other_running_providers(current=provider)
-    # Defaults solo si NO están en el entorno ni en .env.
-    if "HEADLESS" not in env and not _dotenv_defines("HEADLESS"):
+    # Defaults solo si NO están en el entorno ni en .env (con valor no vacío).
+    if not str(env.get("HEADLESS") or "").strip() and not _dotenv_defines("HEADLESS"):
         env["HEADLESS"] = "true"
-    if "PYTHONUNBUFFERED" not in env and not _dotenv_defines("PYTHONUNBUFFERED"):
+    if not str(env.get("PYTHONUNBUFFERED") or "").strip() and not _dotenv_defines("PYTHONUNBUFFERED"):
         env["PYTHONUNBUFFERED"] = "1"
     env["WEBUI_MANAGED_JOB"] = "1"
 
     # Values: por defecto, usar TURBO para evitar el reset pesado por monitor.
-    if provider == "values" and "VALUES_TURBO" not in env and not _dotenv_defines("VALUES_TURBO"):
+    if provider == "values" and not str(env.get("VALUES_TURBO") or "").strip() and not _dotenv_defines("VALUES_TURBO"):
         env["VALUES_TURBO"] = "1"
 
     # ShineMonitor: timeouts acotados para evitar bloqueos largos por planta.
     if provider == "shinemonitor":
-        if "SHINE_DEFAULT_TIMEOUT_MS" not in env and not _dotenv_defines("SHINE_DEFAULT_TIMEOUT_MS"):
+        if not str(env.get("SHINE_DEFAULT_TIMEOUT_MS") or "").strip() and not _dotenv_defines("SHINE_DEFAULT_TIMEOUT_MS"):
             env["SHINE_DEFAULT_TIMEOUT_MS"] = "18000" if others_running else "15000"
-        if "SHINE_NAV_TIMEOUT_MS" not in env and not _dotenv_defines("SHINE_NAV_TIMEOUT_MS"):
+        if not str(env.get("SHINE_NAV_TIMEOUT_MS") or "").strip() and not _dotenv_defines("SHINE_NAV_TIMEOUT_MS"):
             env["SHINE_NAV_TIMEOUT_MS"] = "60000" if others_running else "45000"
 
     # Values: permitir subir timeouts cuando hay concurrencia.
     if provider == "values":
-        if "VALUES_DEFAULT_TIMEOUT_MS" not in env and not _dotenv_defines("VALUES_DEFAULT_TIMEOUT_MS"):
+        if not str(env.get("VALUES_DEFAULT_TIMEOUT_MS") or "").strip() and not _dotenv_defines("VALUES_DEFAULT_TIMEOUT_MS"):
             env["VALUES_DEFAULT_TIMEOUT_MS"] = "45000"
-        if "VALUES_NAV_TIMEOUT_MS" not in env and not _dotenv_defines("VALUES_NAV_TIMEOUT_MS"):
+        if not str(env.get("VALUES_NAV_TIMEOUT_MS") or "").strip() and not _dotenv_defines("VALUES_NAV_TIMEOUT_MS"):
             env["VALUES_NAV_TIMEOUT_MS"] = "120000"
 
     # Usar el python del venv si existe, sino el del proceso actual.
@@ -5099,6 +5099,16 @@ def _finalize_run(provider: str, job: Job) -> None:
                 if curr_slot:
                     with _report_lock:
                         _generate_or_update_report(slot=curr_slot)
+            except Exception:
+                pass
+        elif job.exit_code != 0:
+            try:
+                from providers.system_logger import log_sys_event
+                log_sys_event(
+                    "ERROR",
+                    "WEBUI",
+                    f"[{provider.upper()}] Corrida finalizada con exit_code={job.exit_code} (ok={grid.get('ok')}/{grid.get('total')})",
+                )
             except Exception:
                 pass
     except Exception:
